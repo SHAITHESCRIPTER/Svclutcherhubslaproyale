@@ -448,7 +448,7 @@ Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
 
 -- Speed: velocity injection. WalkSpeed is never touched.
-local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil, LastApplied = 0 }
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 80, Step = 2, Connection = nil, LastApplied = 0 }
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
@@ -844,7 +844,7 @@ function Teleport.ResetStrikesIfReady()
 end
 
 function Teleport.ShowWarning(secondsText)
-	Notify.Show("Cooldown", "Wait " .. secondsText .. " before teleporting again.", "Warning", nil, 2.2, true)
+	Notify.Show("Cooldown", "Wait " .. secondsText .. " before teleporting again.", "Warning", nil, 3.2, true)
 end
 
 function Teleport.ShowStabilityWarning(reason, secondsLeft)
@@ -2272,7 +2272,7 @@ local itemNames = {
 
 local autoCollectPriority = {
 	"True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion",
-	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion"
+	"Sphere of Fury", "First Aid Kit", "Apple", "Lightning Potion"
 }
 
 local function matchesItem(toolName, itemList)
@@ -2994,7 +2994,7 @@ function Items.SetEarlyAutoCollect(state, silent)
 			task.defer(function() if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end end)
 			return
 		end
-		if timerNumber <= 3 then
+		if timerNumber <= 5 then
 			if not silent then createNotification("Early Auto Collect", "Must be activated before there are 3 seconds left.", "Warning") end
 			task.defer(function() if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end end)
 			return
@@ -3550,7 +3550,7 @@ player.CharacterAdded:Connect(function()
 end)
 
 Combat = {
-	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
+	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 40, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
 	HitboxRefreshInterval = 0.35, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
@@ -3558,7 +3558,7 @@ Combat = {
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
 	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.12, AutoGloveTapScanInterval = 0.22,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 25, SlapAuraInterval = 0.85, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
