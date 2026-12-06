@@ -1,3 +1,4 @@
+
 --[[ OP svclutcher script
 Migration map:
 - Main: GetCodeGoBarn, UI.OpenTeleportMenu, SetAutoEarlyBusJump, SetInfiniteJump, SetPlayerStatsESP, SetItemESP, SetAutoRejoin, SetRecommendedSettings, Speed.SetEnabled/SetValue
@@ -128,21 +129,16 @@ function Net.Teleport(root, cframe, lookAt)
 		end
 	end
 	local travel = target - origin
+	local velocity = travel / (math.max(hops, 1) / 60)
+	root.AssemblyLinearVelocity = Vector3.new(
+		math.clamp(velocity.X, -Net.MaxVelocity, Net.MaxVelocity),
+		math.clamp(velocity.Y, -Net.MaxVelocity, Net.MaxVelocity),
+		math.clamp(velocity.Z, -Net.MaxVelocity, Net.MaxVelocity)
+	)
 	Net.Stats.Teleports += 1
-	-- short hops: plain CFrame set, no settle velocity spike for the anti-cheat to read as speed
-	if travel.Magnitude > 30 then
-		local velocity = travel / (math.max(hops, 1) / 60)
-		root.AssemblyLinearVelocity = Vector3.new(
-			math.clamp(velocity.X, -Net.MaxVelocity, Net.MaxVelocity),
-			math.clamp(velocity.Y, -Net.MaxVelocity, Net.MaxVelocity),
-			math.clamp(velocity.Z, -Net.MaxVelocity, Net.MaxVelocity)
-		)
-		for _ = 1, Net.SettleFrames do
-			if not root.Parent then break end
-			RunService.Heartbeat:Wait()
-			root.AssemblyLinearVelocity = Vector3.zero
-		end
-	else
+	for _ = 1, Net.SettleFrames do
+		if not root.Parent then break end
+		RunService.Heartbeat:Wait()
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
 	return true
@@ -452,7 +448,7 @@ Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
 
 -- Speed: velocity injection. WalkSpeed is never touched.
-local Speed = { Enabled = false, Value = 32, Min = 16, Max = 55, Step = 2, Connection = nil, LastApplied = 0 }
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil, LastApplied = 0 }
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
@@ -3554,7 +3550,7 @@ player.CharacterAdded:Connect(function()
 end)
 
 Combat = {
-	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 35, HitboxTransparency = 0.7,
+	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
 	HitboxRefreshInterval = 0.35, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
@@ -3562,7 +3558,7 @@ Combat = {
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
 	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.12, AutoGloveTapScanInterval = 0.22,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 30, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
@@ -4685,12 +4681,12 @@ Anti = {
 	HideUnderMapEnabled = false, StaffEnabled = false, AcidLavaEnabled = false, AcidLavaParts = {},
 	AntiAcidEnabled = false, AntiLavaEnabled = false, AntiCubeOfDeathEnabled = false,
 	RemoveZoneEffectEnabled = false, DeleteAllSeatsEnabled = false, ZoneCenterPushEnabled = false,
-	ZoneCenterPushForce = 1, StaffConnections = {}, StaffHookedPlayers = {}, StaffKickAt = 0,
+	ZoneCenterPushForce = 1, StaffConnections = {},
 	StaffKeywords = {
 		"record", "recording", "rec", "clip", "proof", "evidence", "caught", "exposed", "screen record",
 		"screenrec", "screenshot", "screen shot", "ss", "video", "vid", "obs", "shadowplay", "geforce",
 		"nvidia", "stream", "streaming", "live", "staff", "admin", "mod", "moderator", "report", "reported",
-		"ticket", "grava", "gravando", "prova", "aufnahme", "beweis", "enregistrer",
+		"ticket", "discord", "grava", "gravando", "prova", "print", "aufnahme", "beweis", "enregistrer",
 		"preuve", "filmer", "registrare", "录制", "录像", "録画", "証拠"
 	}
 }
@@ -4736,22 +4732,12 @@ end
 function Anti.ClearStaffConnections()
 	for _, connection in ipairs(Anti.StaffConnections) do connection:Disconnect() end
 	Anti.StaffConnections = {}
-	Anti.StaffHookedPlayers = {}
 end
 
-function Anti.EscapePattern(text)
-	return (tostring(text):gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
-end
-
--- whole-word only, so "class" / "direct" / "mode" / "alive" no longer trip it
 function Anti.GetStaffKeyword(message)
 	local lowerMessage = string.lower(tostring(message or ""))
 	for _, keyword in ipairs(Anti.StaffKeywords) do
-		local lowerKeyword = string.lower(tostring(keyword))
-		local escaped = Anti.EscapePattern(lowerKeyword)
-		local front = string.find(lowerKeyword, "^%w") and "%f[%w]" or ""
-		local back = string.find(lowerKeyword, "%w$") and "%f[%W]" or ""
-		if string.find(lowerMessage, front .. escaped .. back) then return keyword end
+		if string.find(lowerMessage, string.lower(tostring(keyword)), 1, true) then return keyword end
 	end
 	return nil
 end
@@ -4760,15 +4746,11 @@ function Anti.HandleStaffChat(speaker, message)
 	if not Anti.StaffEnabled or speaker == player then return end
 	local keyword = Anti.GetStaffKeyword(message)
 	if not keyword then return end
-	if Anti.StaffKickAt and os.clock() - Anti.StaffKickAt < 1 then return end
-	Anti.StaffKickAt = os.clock()
 	player:Kick("Anti-Staff detected chat from " .. (speaker and speaker.Name or "Unknown") .. ": " .. tostring(message) .. " [" .. tostring(keyword) .. "]")
 end
 
 function Anti.HookStaffPlayer(targetPlayer)
 	if not targetPlayer or targetPlayer == player then return end
-	if Anti.StaffHookedPlayers[targetPlayer] then return end
-	Anti.StaffHookedPlayers[targetPlayer] = true
 	table.insert(Anti.StaffConnections, targetPlayer.Chatted:Connect(function(message)
 		Anti.HandleStaffChat(targetPlayer, message)
 	end))
@@ -4802,14 +4784,6 @@ function Anti.GetGroundReturnCFrame(root)
 	if character then table.insert(excludeInstances, character) end
 	if platform then table.insert(excludeInstances, platform) end
 	params.FilterDescendantsInstances = excludeInstances
-	-- already above ground: just hop to the floor underfoot, never raycast from 320 (lobby roof bug)
-	if root.Position.Y >= UNDER_MAP_PLATFORM_Y + 8 then
-		local shortResult = workspace:Raycast(root.Position + Vector3.new(0, 3, 0), Vector3.new(0, -18, 0), params)
-		if shortResult then
-			return CFrame.new(returnX, shortResult.Position.Y + UNDER_MAP_SAFE_OFFSET, returnZ)
-		end
-		return CFrame.new(root.Position + Vector3.new(0, 4, 0))
-	end
 	local result = workspace:Raycast(Vector3.new(returnX, 320, returnZ), Vector3.new(0, -520, 0), params)
 	if result and result.Position.Y > -80 and result.Position.Y < 260 then
 		return CFrame.new(returnX, result.Position.Y + UNDER_MAP_SAFE_OFFSET, returnZ)
@@ -4885,7 +4859,6 @@ Players.PlayerRemoving:Connect(function(otherPlayer)
 	Combat.ClearPlayerHitboxRefresh(otherPlayer)
 	Combat.ResetHitbox(otherPlayer)
 	Combat.SavedHitboxes[otherPlayer] = nil
-	Anti.StaffHookedPlayers[otherPlayer] = nil
 end)
 
 pcall(function()
@@ -8367,9 +8340,8 @@ AddDropdown(TabSettings, "Theme", "Change the color theme", allThemeNames, Prefe
 task.defer(UI.SyncCustomSettingInputVisuals)
 task.delay(0.35, UI.SyncCustomSettingInputVisuals)
 
--- inject: force the toggle visual off but do NOT teleport, so nothing moves on load
 task.defer(function()
-	Anti.HideUnderMapEnabled = false
+	Anti.SetHideUnderMap(false, true)
 	if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(false, false) end
 end)
 
