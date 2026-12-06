@@ -3550,7 +3550,7 @@ player.CharacterAdded:Connect(function()
 end)
 
 Combat = {
-	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
+	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 35, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
 	HitboxRefreshInterval = 0.35, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
@@ -3558,7 +3558,7 @@ Combat = {
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
 	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.12, AutoGloveTapScanInterval = 0.22,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 30, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
