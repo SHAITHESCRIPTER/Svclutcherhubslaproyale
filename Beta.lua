@@ -448,7 +448,7 @@ Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
 
 -- Speed: velocity injection. WalkSpeed is never touched.
-local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil, LastApplied = 0 }
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 55, Step = 2, Connection = nil, LastApplied = 0 }
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
@@ -3550,7 +3550,7 @@ player.CharacterAdded:Connect(function()
 end)
 
 Combat = {
-	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 35, HitboxTransparency = 0.7,
+	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
 	HitboxRefreshInterval = 0.35, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
@@ -3558,7 +3558,7 @@ Combat = {
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
 	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.12, AutoGloveTapScanInterval = 0.22,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 30, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 40, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
@@ -3567,7 +3567,7 @@ Combat = {
 	AntiSlapEnabled = false, AntiSlapConnections = {}, AntiSlapBoxFolder = nil, AntiSlapWasRagdolled = false,
 	AntiSlapEnabledAt = 0, AntiSlapActiveUntil = 0, LastAntiSlapBoxAt = 0, LastAntiSlapCheckAt = 0,
 	AntiSlapCheckInterval = 0.35, AntiSlapBoxDuration = 1, GloveSizeScale = 1, GloveSizeMin = 1,
-	GloveSizeMax = 8, GloveSizeStep = 0.25, GloveSizeOriginals = {}, GloveSizeLabel = nil,
+	GloveSizeMax = 9, GloveSizeStep = 0.25, GloveSizeOriginals = {}, GloveSizeLabel = nil,
 	GloveSizeConnections = {}, GloveSizeCharacterAddedConnection = nil
 }
 
