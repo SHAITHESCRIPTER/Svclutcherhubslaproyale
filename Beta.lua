@@ -9,15 +9,14 @@ Migration map:
 - Settings: NotificationsDisabled, theme dropdown, preference auto-save
 
 FIX LOG (anticheat + lag):
-- Teleport is frame-interpolated (eased dash) with a hard 42 studs/frame cap and a min 0.22s gap; physics frozen in transit.
-- Net is now a single-drain token bucket (11/s, cap 3) with per-part dedupe, range gate and failure backoff.
-- Slaps and pickups are blocked while a dash is resolving.
-- Speed is a CFrame micro-stepper: WalkSpeed stays 16, per-frame delta capped, velocity zeroed, stairs assisted.
-- Slap pipeline throttled: aura 0.6s, crate aura 0.12s, crate slaps 0.13s, pickup F gap 0.13s.
-- Item ESP distance-culled to 700 studs, 4s refresh.
-- Anti-lava/acid/zone/seats loops no longer hammer GetDescendants 10x/sec.
-- Auto-permanent loop, timer scan, hitbox refresh, stability watcher slowed.
-- KickGuard: catches kick/disconnect/teleport-failure/no-respawn and hops to a live server.
+- Single global remote budget (9/s, cap 6) shared by slaps, item remotes and bus jump.
+- Slap bucket 8/s cap 2, per-part dedupe, range gate, failure backoff.
+- Panic throttle widens gaps when the drop rate spikes; desync detector backs off on server corrections.
+- Teleport: eased dash, 30 studs/frame cap, 0.3s gap, ground gate, 4-frame settle.
+- Slaps and pickups blocked while a dash resolves.
+- Speed is a CFrame micro-stepper: WalkSpeed stays 16, per-frame cap, drift hold while collecting.
+- Context toggles never auto-start on join.
+- KickGuard: kick/disconnect/teleport-fail/no-respawn -> hop to a live server.
 ]]
 
 local Services = {
@@ -97,31 +96,59 @@ task.spawn(function()
 	end
 end)
 
--- Net: funnel for everything the anti-cheat can see.
--- Profiles: "safe" trades throughput for plausibility, "fast" is the old behaviour minus the slams.
+-- Net: the single funnel for everything the anti-cheat can see.
+-- Two layers: a per-slap bucket and a global remote budget that every remote draws from.
 local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
-	Tokens = 3, Capacity = 3, RefillRate = 11, MaxDrainPerTick = 1, SamePartGap = 0.14,
-	QueueLimit = 24, MaxRange = 45, BackoffUntil = 0,
-	MaxVelocity = 200, SettleFrames = 2, RespawnGrace = 0.8, LastSpawnAt = -math.huge,
+	Tokens = 2, Capacity = 2, RefillRate = 8, MaxDrainPerTick = 1, SamePartGap = 0.16,
+	QueueLimit = 20, MaxRange = 42, BackoffUntil = 0,
+	Global = { Tokens = 6, Capacity = 6, Refill = 9, LastAt = 0 },
+	MaxVelocity = 200, SettleFrames = 4, RespawnGrace = 1.2, LastSpawnAt = -math.huge,
 	LastTeleportAt = 0, LastGoal = nil, TeleportBusy = false, PausedUntil = 0,
-	MinTeleportGap = 0.22, StudsPerFrame = 42, MinSteps = 3, MaxSteps = 20, MaxTeleportTime = 0.5,
-	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0, Backoffs = 0 },
+	MinTeleportGap = 0.3, StudsPerFrame = 30, MinSteps = 4, MaxSteps = 30, MaxTeleportTime = 0.7,
+	HumanoidDefaults = nil,
+	Stats = { Fired = 0, Dropped = 0, Teleports = 0, Backoffs = 0, Panics = 0, Desync = 0 },
+	LastDropCheck = 0, LastDropCount = 0,
 }
+
+Net.Global.LastAt = os.clock()
 
 function Net.SetMode(mode)
 	if mode == "fast" then
-		Net.Capacity, Net.Tokens, Net.RefillRate, Net.MaxDrainPerTick, Net.SamePartGap = 6, 6, 18, 2, 0.10
-		Net.MinTeleportGap, Net.StudsPerFrame, Net.MaxSteps, Net.MaxTeleportTime = 0.16, 70, 8, 0.28
+		Net.Capacity, Net.Tokens, Net.RefillRate, Net.MaxDrainPerTick, Net.SamePartGap = 4, 4, 14, 2, 0.12
+		Net.MinTeleportGap, Net.StudsPerFrame, Net.MaxSteps, Net.MaxTeleportTime = 0.2, 55, 12, 0.4
+		Net.Global.Capacity, Net.Global.Tokens, Net.Global.Refill = 10, 10, 16
 	else
-		Net.Capacity, Net.Tokens, Net.RefillRate, Net.MaxDrainPerTick, Net.SamePartGap = 3, 3, 11, 1, 0.14
-		Net.MinTeleportGap, Net.StudsPerFrame, Net.MaxSteps, Net.MaxTeleportTime = 0.22, 42, 20, 0.5
+		Net.Capacity, Net.Tokens, Net.RefillRate, Net.MaxDrainPerTick, Net.SamePartGap = 2, 2, 8, 1, 0.16
+		Net.MinTeleportGap, Net.StudsPerFrame, Net.MaxSteps, Net.MaxTeleportTime = 0.3, 30, 30, 0.7
+		Net.Global.Capacity, Net.Global.Tokens, Net.Global.Refill = 6, 6, 9
 	end
 	Net.Tokens = Net.Capacity
+	Net.Global.Tokens = Net.Global.Capacity
+	Net.Global.LastAt = os.clock()
 end
 
 function Net.IsBusy()
 	return Net.TeleportBusy or os.clock() < Net.PausedUntil
+end
+
+function Net.SpendGlobal(cost)
+	local now = os.clock()
+	Net.Global.Tokens = math.min(Net.Global.Capacity, Net.Global.Tokens + Net.Global.Refill * (now - Net.Global.LastAt))
+	Net.Global.LastAt = now
+	cost = cost or 1
+	if Net.Global.Tokens < cost then return false end
+	Net.Global.Tokens -= cost
+	return true
+end
+
+-- Use this for every non-slap remote so the shared budget stays honest.
+function Net.FireRemote(remote, ...)
+	if not remote or not remote.Parent or not remote:IsA("RemoteEvent") then return false end
+	if Net.IsBusy() then return false end
+	if not Net.SpendGlobal(1) then return false end
+	local args = table.pack(...)
+	return pcall(function() remote:FireServer(table.unpack(args, 1, args.n)) end)
 end
 
 function Net.GetSlapRemote()
@@ -165,6 +192,12 @@ end
 function Net.FireSlap(target)
 	local remote = Net.GetSlapRemote()
 	if not remote then return false end
+	if not Net.SpendGlobal(1) then
+		-- put it back at the front of the line instead of burning the token
+		table.insert(Net.Queue, 1, target)
+		Net.QueueCount += 1
+		return false
+	end
 	Net.Stats.Fired += 1
 	local ok = pcall(function() remote:FireServer(target) end)
 	if not ok then
@@ -177,31 +210,69 @@ end
 
 RunService.Heartbeat:Connect(function(dt)
 	Net.Tokens = math.min(Net.Capacity, Net.Tokens + Net.RefillRate * dt)
-	if os.clock() - Net.LastPruneAt > 1.5 then
-		Net.LastPruneAt = os.clock()
-		local cutoff = os.clock() - 2
+	local now = os.clock()
+	if now - Net.LastPruneAt > 1.5 then
+		Net.LastPruneAt = now
+		local cutoff = now - 2
 		for part, at in pairs(Net.LastPartFire) do
 			if at < cutoff then Net.LastPartFire[part] = nil end
 		end
 	end
+	-- Panic throttle: if we are dropping a lot, everything gets slower for a moment.
+	if now - Net.LastDropCheck > 2 then
+		local delta = Net.Stats.Dropped - Net.LastDropCount
+		if delta >= 12 then
+			Net.BackoffUntil = math.max(Net.BackoffUntil, now + 1.5)
+			Net.SamePartGap = math.min(Net.SamePartGap + 0.02, 0.32)
+			Net.Stats.Panics += 1
+		elseif delta <= 2 then
+			Net.SamePartGap = math.max(Net.SamePartGap - 0.01, 0.12)
+		end
+		Net.LastDropCount = Net.Stats.Dropped
+		Net.LastDropCheck = now
+	end
 	if Net.QueueCount == 0 or Net.IsBusy() then return end
 	local drained = 0
 	while Net.QueueCount > 0 and Net.Tokens >= 1 and drained < Net.MaxDrainPerTick do
-		local target = table.remove(Net.Queue, 1)
-		Net.QueueCount -= 1
-		drained += 1
-		Net.Tokens -= 1
-		if target and target.Parent then Net.FireSlap(target) end
+		local target = Net.Queue[1]
+		if not target or not target.Parent then
+			table.remove(Net.Queue, 1)
+			Net.QueueCount -= 1
+		elseif Net.Global.Tokens < 1 then
+			break
+		else
+			table.remove(Net.Queue, 1)
+			Net.QueueCount -= 1
+			drained += 1
+			Net.Tokens -= 1
+			Net.FireSlap(target)
+		end
 	end
 end)
 
--- Eased, frame-budgeted dash. The server sees a smooth curve instead of a snap,
--- and physics is frozen for the whole transit so the humanoid controller cannot
--- add its own motion on top of ours.
-function Net.Teleport(root, cframe, lookAt)
+-- Eased, frame-budgeted dash. Physics frozen for the whole transit, ground gate
+-- before we start, and a long settle afterwards so the humanoid controller has
+-- nothing to argue with when it takes over again.
+function Net.Teleport(root, cframe, lookAt, force)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
 	if Net.TeleportBusy then return false end
 	Net.TeleportBusy = true
+
+	local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
+
+	-- Never dash out of a ragdoll or off a fall unless we are told to.
+	if humanoid and not force then
+		local state = humanoid:GetState()
+		if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics or humanoid.PlatformStand then
+			Net.TeleportBusy = false
+			return false
+		end
+		local groundDeadline = os.clock() + 0.7
+		while os.clock() < groundDeadline and root.Parent and humanoid.FloorMaterial == Enum.Material.Air do
+			RunService.Heartbeat:Wait()
+		end
+		if not root.Parent then Net.TeleportBusy = false return false end
+	end
 
 	local gap = Net.MinTeleportGap - (os.clock() - (Net.LastTeleportAt or 0))
 	if gap > 0 then
@@ -210,7 +281,7 @@ function Net.Teleport(root, cframe, lookAt)
 	end
 	if not root.Parent then Net.TeleportBusy = false return false end
 	Net.LastTeleportAt = os.clock()
-	Net.PausedUntil = os.clock() + 0.25
+	Net.PausedUntil = os.clock() + 0.3
 
 	local originCFrame = root.CFrame
 	local target = cframe.Position
@@ -221,10 +292,9 @@ function Net.Teleport(root, cframe, lookAt)
 	local flatFacing = Vector3.new(facing.X, target.Y, facing.Z)
 	local goal = (flatFacing - target).Magnitude > 0.1 and CFrame.lookAt(target, flatFacing) or CFrame.new(target)
 
-	local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
 	if humanoid then pcall(function() humanoid.AutoRotate = false end) end
 
-	local steps = math.clamp(math.ceil(distance / Net.StudsPerFrame), math.max(Net.MinSteps, 3), Net.MaxSteps)
+	local steps = math.clamp(math.ceil(distance / Net.StudsPerFrame), math.max(Net.MinSteps, 4), Net.MaxSteps)
 	local perStep = math.clamp(Net.MaxTeleportTime / steps, 1 / 240, 0.06)
 
 	root.AssemblyAngularVelocity = Vector3.zero
@@ -253,10 +323,19 @@ function Net.Teleport(root, cframe, lookAt)
 		if not root.Parent then break end
 		task.wait(1 / 60)
 		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
 	end
 	if humanoid then pcall(function() humanoid.AutoRotate = true end) end
 
-	Net.PausedUntil = os.clock() + 0.15
+	-- If the server shoved us well away from where we put ourselves, it corrected us.
+	if root.Parent and (root.Position - goal.Position).Magnitude > 12 then
+		Net.Stats.Desync += 1
+		if Net.Stats.Desync % 3 == 0 then
+			Net.BackoffUntil = math.max(Net.BackoffUntil, os.clock() + 2)
+		end
+	end
+
+	Net.PausedUntil = os.clock() + 0.2
 	Net.Stats.Teleports += 1
 	Net.TeleportBusy = false
 	return true
@@ -270,6 +349,7 @@ player.CharacterAdded:Connect(function(character)
 	Net.QueueCount = 0
 	Net.TeleportBusy = false
 	Net.PausedUntil = 0
+	Net.Stats.Desync = 0
 	table.clear(Net.LastPartFire)
 	local humanoid = character:WaitForChild("Humanoid", 5)
 	if humanoid then
@@ -477,8 +557,8 @@ Main.KeypadSearchRadius = 170
 
 Teleport.DefaultMaxStrikes = 4
 Teleport.DefaultCooldown = 5.0
-Teleport.DefaultDebounce = 0.6
-Teleport.DefaultPostFLock = 0.2
+Teleport.DefaultDebounce = 0.75
+Teleport.DefaultPostFLock = 0.25
 Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
 Teleport.Cooldown = Teleport.DefaultCooldown
 Teleport.Debounce = Teleport.DefaultDebounce
@@ -525,7 +605,7 @@ Items.AutoPickupTouchedConnection = nil
 Items.AutoPickupTouchEndedConnection = nil
 Items.AutoPickupThread = nil
 Items.AutoPickupTouching = {}
-Items.AutoPickupScanInterval = 0.25
+Items.AutoPickupScanInterval = 0.3
 Items.AutoPickupFollowInterval = 0.05
 Items.LastAutoPickupFollowAt = 0
 Items.Crates = {}
@@ -536,26 +616,26 @@ Items.CrateWatcherRoot = nil
 Items.CrateWatcherStarting = false
 Items.CrateCollectPart = nil
 Items.CollectCratesBusy = false
-Items.CollectCratesSlapInterval = 0.13
+Items.CollectCratesSlapInterval = 0.16
 Items.CrateCollectSlaps = 8
 Items.FastCollectCratesEnabled = false
 Items.FastCollectCratesThread = nil
-Items.FastCollectCratesInterval = 0.14
+Items.FastCollectCratesInterval = 0.18
 Items.FastCollectCratesLastScan = 0
 Items.FastCollectCratesScanInterval = 1.5
 Items.FastCollectCratesBox = nil
 Items.FastCollectCratesBoxSize = Vector3.new(20, 20, 20)
 Items.FastCollectCratesLastNearbyScan = 0
-Items.FastCollectCratesNearbyScanInterval = 0.35
+Items.FastCollectCratesNearbyScanInterval = 0.4
 Items.FastCollectCratesNearbyCache = {}
 Items.CratePartCache = {}
 Items.CrateFireCache = {}
-Items.CrateFireCacheInterval = 0.35
+Items.CrateFireCacheInterval = 0.4
 Items.CrateUsedCache = {}
-Items.CrateUsedCacheInterval = 0.08
+Items.CrateUsedCacheInterval = 0.1
 Items.CrateAuraEnabled = false
 Items.CrateAuraThread = nil
-Items.CrateAuraInterval = 0.12
+Items.CrateAuraInterval = 0.16
 Items.LastCrateNotificationAt = 0
 Items.CrateNotificationCooldown = 3
 Items.AutoCollectCratesLastStart = 0
@@ -563,17 +643,17 @@ Items.AutoCollectCratesStartCooldown = 1
 Items.AutoBombBusEnabled = false
 Items.AutoGotoCrateEnabled = false
 Items.GetAllItemsEnabled = false
-Items.CollectCratesMaxRuntime = 180
+Items.CollectCratesMaxRuntime = 240
 Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
 
 -- Speed: CFrame micro-stepper. WalkSpeed is never touched, horizontal velocity is
 -- zeroed every frame, and the per-frame delta has a hard ceiling so the server's
 -- speed sampler stays inside tolerance at any configured value.
-local Speed = { Enabled = false, Value = 26, Min = 16, Max = 400, WarnAbove = 120, Step = 2, Connection = nil, LastApplied = 0 }
+local Speed = { Enabled = false, Value = 26, Min = 16, Max = 400, WarnAbove = 110, Step = 2, Connection = nil, LastApplied = 0 }
 
 function Speed.GetStepCap()
-	return math.clamp(Speed.Value * 0.06, 4, 14)
+	return math.clamp(Speed.Value * 0.06, 4, 12)
 end
 
 function Speed.Apply(dt)
@@ -583,7 +663,16 @@ function Speed.Apply(dt)
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not humanoid or not root or humanoid.Health <= 0 or not root.Parent then return end
-	if Items.MovementPaused or humanoid.PlatformStand then return end
+	if Items.MovementPaused or humanoid.PlatformStand then
+		-- Hold the pad: kill horizontal drift instead of letting the last frame's
+		-- velocity keep carrying us off the landing spot.
+		if not Net.TeleportBusy then
+			local heldVelocity = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(0, heldVelocity.Y, 0)
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+		return
+	end
 	local state = humanoid:GetState()
 	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics
 		or state == Enum.HumanoidStateType.FallingDown or state == Enum.HumanoidStateType.Climbing
@@ -651,6 +740,21 @@ function Speed.SetValue(value, silent)
 		createNotification("Walk Speed", "Speed set to " .. tostring(math.floor(Speed.Value + 0.5)) .. ".")
 	end
 end
+
+-- Collect hold: while movement is paused the humanoid controller keeps re-injecting
+-- velocity between dashes. Clamp horizontal drift every frame so teleport landings
+-- stay put, without fighting an in-flight dash.
+RunService.RenderStepped:Connect(function()
+	if not Items.MovementPaused or Net.TeleportBusy then return end
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root or not root.Parent then return end
+	local velocity = root.AssemblyLinearVelocity
+	if velocity.X ~= 0 or velocity.Z ~= 0 then
+		root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+	end
+	root.AssemblyAngularVelocity = Vector3.zero
+end)
 
 Teleport.Locations = {
 	{ Name = "Acid", Position = Vector3.new(-113, 14, -625) },
@@ -914,7 +1018,7 @@ function Main.EnterBarnKeypadCode(code)
 		local button = Main.FindBarnKeypadButton(digit, false)
 		if not Main.ActivateBarnKeypadButton(button) then return false end
 		pressed += 1
-		task.wait(0.09)
+		task.wait(0.12)
 	end
 	if not Main.ActivateBarnKeypadButton(Main.FindBarnKeypadButton(nil, true)) then return false end
 	return pressed == #code
@@ -1710,7 +1814,12 @@ local movementSave = nil
 local function setMovementPaused(paused)
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
 	Items.MovementPaused = paused == true
+	if paused and root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
 	if not humanoid then return end
 	if paused then
 		if not movementSave or movementSave.Character ~= character then
@@ -2070,7 +2179,7 @@ function Items.MoveUnderMapAfterCrates()
 	if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(true, false) end
 	local targetCFrame = CFrame.new(root.Position.X, platform.Position.Y + (platform.Size.Y * 0.5) + UNDER_MAP_SAFE_OFFSET, root.Position.Z)
 	Teleport.MoveRoot(root, targetCFrame)
-	Wait.Sleep(0.08, function() return root.Parent ~= nil end)
+	Wait.Sleep(0.1, function() return root.Parent ~= nil end)
 	if root and root.Parent then Teleport.MoveRoot(root, targetCFrame) end
 	return true
 end
@@ -2166,7 +2275,7 @@ function Items.CollectSingleCrate(crate, alreadyTeleported)
 	if not alreadyTeleported and not Items.TeleportUnderCrate(crate) then return false end
 	local startedAt = os.clock()
 	while not Items.IsCrateUsedUp(crate) and Items.CollectCratesBusy do
-		if os.clock() - startedAt > 8 then break end
+		if os.clock() - startedAt > 10 then break end
 		setMovementPaused(true)
 		local part = Items.GetCratePart(crate)
 		if not part then break end
@@ -2185,7 +2294,7 @@ function Items.CollectCrates()
 	Items.StartCrateWatcher()
 	setMovementPaused(true)
 	task.spawn(function()
-		local deadline = os.clock() + (Items.CollectCratesMaxRuntime or 180)
+		local deadline = os.clock() + (Items.CollectCratesMaxRuntime or 240)
 		local ok, err = pcall(function()
 			local targets = Items.GetCrateCollectTargets()
 			if #targets == 0 then
@@ -2219,7 +2328,7 @@ function Items.CollectCrates()
 					if readyCrate and readyCrate ~= currentCrate then
 						moveToCrate(readyCrate)
 					else
-						task.wait(0.1)
+						task.wait(0.12)
 					end
 				end
 			end
@@ -2250,7 +2359,7 @@ function Items.TryStartAutoCollectCrates()
 	if now - (Items.AutoCollectCratesLastStart or 0) < Items.AutoCollectCratesStartCooldown then return false end
 	if not Items.HasLiveCrateTargets() then return false end
 	Items.AutoCollectCratesLastStart = now
-	task.delay(0.2, function()
+	task.delay(0.25, function()
 		if Items.FastCollectCratesEnabled and not Items.CollectCratesBusy then Items.CollectCrates() end
 	end)
 	return true
@@ -2298,7 +2407,7 @@ function Items.SlapCrate(cratePart)
 	if not cratePart or not cratePart.Parent or not Items.CanSlapCrate(cratePart) then return false end
 	if not Net.QueueSlap(cratePart) then return false end
 	local now = os.clock()
-	if now - (Items.LastCrateActivateAt or 0) > 0.15 then
+	if now - (Items.LastCrateActivateAt or 0) > 0.2 then
 		Items.LastCrateActivateAt = now
 		local tool = Combat.GetEquippedTool and Combat.GetEquippedTool()
 		if tool then pcall(function() tool:Activate() end) end
@@ -2401,7 +2510,7 @@ function Main.GetCodeGoBarn()
 		end, 3) or ""
 		Notify.Show("Code Found", code ~= "" and code or "No code found.", code ~= "" and "Success" or "Info", nil, 4, true)
 		if code ~= "" then
-			Wait.Sleep(0.2)
+			Wait.Sleep(0.25)
 			if Main.EnterBarnKeypadCode(code) then
 				Notify.Show("Barn Keypad", "Entered and submitted " .. code .. ".", "Success", nil, 3.5, true)
 			else
@@ -2646,7 +2755,7 @@ end
 
 local pressF
 local lastPressFAt = 0
-local PRESS_F_MIN_GAP = 0.13
+local PRESS_F_MIN_GAP = 0.16
 
 function pressF(skipPickupLock)
 	local VirtualInputManager = game:GetService("VirtualInputManager")
@@ -2802,7 +2911,7 @@ function Items.StartAutoPickupThread()
 				end
 			end
 			if shouldPressPickup and not isTouchDevice then Items.UsePickupInput(nil, nil) end
-			task.wait(Items.AutoPickupScanInterval or 0.25)
+			task.wait(Items.AutoPickupScanInterval or 0.3)
 		end
 		Items.AutoPickupThread = nil
 	end)
@@ -2835,7 +2944,7 @@ local AUTO_PERMANENT_SCAN_INTERVAL = 0.05
 local runAutoUsePermanentItems = nil
 local toolUseBusy = false
 local lastToolUseAt = 0
-local TOOL_USE_SPACING = 0.35
+local TOOL_USE_SPACING = 0.4
 local autoSortEnabled = false
 local autoSortBusy = false
 local autoSortQueued = false
@@ -2927,7 +3036,7 @@ function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName
 		while Items.IsPriorityCollectEnabled(mode) and os.clock() < stopAt and isSameItemStillThere(itemObject, itemPart, itemName) do
 			if mode ~= "Auto" and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) then break end
 			Items.UsePickupInput(itemObject, itemPart)
-			task.wait(0.12)
+			task.wait(0.15)
 		end
 	end)
 end
@@ -3114,13 +3223,13 @@ function Items.RunPriorityAutoCollect(mode)
 			Teleport.AddStrike()
 			Teleport.StartFBlock()
 			createNotification(title, "Collected " .. itemName)
-			task.delay(0.05, function()
+			task.delay(0.1, function()
 				if Items.IsPriorityCollectEnabled(mode) and isSameItemStillThere(itemObject, itemPart, itemName) then
-					Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName, 1.35)
+					Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName, 1.5)
 				end
 			end)
 		end
-		task.wait(0.5)
+		task.wait(0.6)
 	end
 	setMovementPaused(false)
 end
@@ -3652,7 +3761,7 @@ end
 runAutoUsePermanentItems = function()
 	while autoPermanentEnabled do
 		local used = tryAutoUsePermanentItem()
-		task.wait(used and AUTO_PERMANENT_SCAN_INTERVAL or 0.25)
+		task.wait(used and AUTO_PERMANENT_SCAN_INTERVAL or 0.3)
 	end
 end
 
@@ -3672,7 +3781,7 @@ local function runAutoHeal()
 	hookAutoHealCharacter()
 	while autoHealEnabled do
 		tryAutoHeal()
-		task.wait(0.5)
+		task.wait(0.6)
 	end
 	autoHealThread = nil
 end
@@ -3705,20 +3814,20 @@ Combat = {
 	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
-	HitboxRefreshInterval = 0.75, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
+	HitboxRefreshInterval = 1.0, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
 	PlayerTpButtonGuis = {}, PlayerTpButtonConnections = {}, PlayerTpButtonPlayerConnections = {},
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
-	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.18, AutoGloveTapScanInterval = 0.4,
+	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.2, AutoGloveTapScanInterval = 0.45,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 20, SlapAuraInterval = 0.6, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 20, SlapAuraInterval = 0.75, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
 	LastGloveTpSlapWarning = 0, GloveTpSlapBusy = false, GloveTpSlapInternalActivate = false,
-	GloveTpSlapHoldTime = 0.5, GloveTpSlapDebounce = 1, GloveTpSlapActionName = "GloveTpSlapClickBlock",
+	GloveTpSlapHoldTime = 0.5, GloveTpSlapDebounce = 1.2, GloveTpSlapActionName = "GloveTpSlapClickBlock",
 	AntiSlapEnabled = false, AntiSlapConnections = {}, AntiSlapBoxFolder = nil, AntiSlapWasRagdolled = false,
 	AntiSlapEnabledAt = 0, AntiSlapActiveUntil = 0, LastAntiSlapBoxAt = 0, LastAntiSlapCheckAt = 0,
-	AntiSlapCheckInterval = 0.35, AntiSlapBoxDuration = 1, GloveSizeScale = 1, GloveSizeMin = 1,
+	AntiSlapCheckInterval = 0.4, AntiSlapBoxDuration = 1, GloveSizeScale = 1, GloveSizeMin = 1,
 	GloveSizeMax = 8, GloveSizeStep = 0.25, GloveSizeOriginals = {}, GloveSizeLabel = nil,
 	GloveSizeConnections = {}, GloveSizeCharacterAddedConnection = nil
 }
@@ -4671,7 +4780,7 @@ function Combat.TeleportToPlayer(targetPlayer)
 	Combat.StabilizeCharacter(character, root)
 	Teleport.MoveRoot(root, targetCFrame)
 	Combat.StabilizeCharacter(character, root)
-	task.delay(0.15, function()
+	task.delay(0.2, function()
 		if character.Parent and root.Parent then Combat.StabilizeCharacter(character, root) end
 	end)
 	Teleport.AddStrike()
@@ -4989,7 +5098,7 @@ function Combat.SetupPlayerHitboxRefresh(otherPlayer)
 	local function hookCharacter(character)
 		if not character then return end
 		Combat.HookPlayerHitboxStatus(otherPlayer, character)
-		task.delay(0.25, function() Combat.RefreshPlayerHitboxForRagdoll(otherPlayer) end)
+		task.delay(0.3, function() Combat.RefreshPlayerHitboxForRagdoll(otherPlayer) end)
 	end
 	Combat.HitboxCharacterConnections[otherPlayer] = otherPlayer.CharacterAdded:Connect(hookCharacter)
 	if otherPlayer.Character then hookCharacter(otherPlayer.Character) end
@@ -5270,9 +5379,9 @@ end
 
 function Teleport.GetOptimizedCooldownSettingsForPing(ping)
 	ping = tonumber(ping) or 131
-	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.6, MaxStrikes = 4 } end
-	if ping <= 130 then return { FLock = 0.2, TPDebounce = 0.5, MaxStrikes = 5 } end
-	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 4 }
+	if ping <= 80 then return { FLock = 0.25, TPDebounce = 0.75, MaxStrikes = 4 } end
+	if ping <= 130 then return { FLock = 0.3, TPDebounce = 0.65, MaxStrikes = 5 } end
+	return { FLock = 0.6, TPDebounce = 1.1, MaxStrikes = 4 }
 end
 
 function Teleport.ApplyAutoOptimizedCooldownSettings(ping, silent)
@@ -5402,9 +5511,19 @@ local function AddButton(tab, title, desc, icon, callback)
 	})
 end
 
+-- Toggles that depend on lobby state, a live target, a spawned crate or a running
+-- countdown. They are still saved, but always load OFF and never fire on join.
+local NO_AUTO_START = {
+	EarlyBusJump = true, EarlyAutoCollect = true, AutoCollect = true, InstantLand = true,
+	HideUnderMap = true, KillPlayer = true, GetAllItems = true, AutoGotoCrate = true,
+	ZoneCenterPush = true, AutoWin = true, FastCollectCrates = true, CrateAura = true,
+	AutoBombBus = true, SlapAuraRange = true, RecommendedSettings = true,
+}
+
 local function AddToggle(tab, title, desc, default, callback, key)
 	local prefKey = key or title
-	local ref = { Value = getSavedToggle(prefKey, default), Control = nil }
+	local restorable = NO_AUTO_START[prefKey] ~= true
+	local ref = { Value = restorable and getSavedToggle(prefKey, default) or false, Control = nil }
 	local suppress = false
 	local suppressUntil = 0
 	local toggleReady = false
@@ -5434,6 +5553,7 @@ local function AddToggle(tab, title, desc, default, callback, key)
 		suppress = false
 	end
 	local function syncActualFeatureState()
+		if not restorable then return end
 		if not UI.GetRecommendedFeatureState then return end
 		local actual = UI.GetRecommendedFeatureState(prefKey)
 		if actual ~= nil and actual ~= ref.Value then
@@ -5452,7 +5572,7 @@ local function AddToggle(tab, title, desc, default, callback, key)
 	task.defer(function()
 		toggleReady = true
 		syncVisual()
-		if ref.Value then
+		if ref.Value and restorable then
 			task.spawn(function()
 				waitForStartupCharacterReady(6)
 				if ref.Value then safeTask(callback, true, true) end
@@ -5708,15 +5828,15 @@ local function PortedSections()
 	end
 
 	function Combat.SetSlapAuraSpeed(mode)
-		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.35 or 0.6
+		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.45 or 0.75
 	end
 
 	local autoWinTarget = nil
 	local autoWinHitCount = 0
 	local autoWinPauseUntil = 0
-	local AUTO_WIN_INTERVAL = 3
-	local AUTO_WIN_TARGETS_BEFORE_PAUSE = 5
-	local AUTO_WIN_PAUSE_DURATION = 10
+	local AUTO_WIN_INTERVAL = 3.5
+	local AUTO_WIN_TARGETS_BEFORE_PAUSE = 4
+	local AUTO_WIN_PAUSE_DURATION = 12
 
 	local function AutoWinGetRoot(targetPlayer)
 		local character = targetPlayer and targetPlayer.Character
@@ -5939,12 +6059,12 @@ local function PortedSections()
 				else
 					local originalCFrame = localRoot.CFrame
 					Net.Teleport(localRoot, targetRoot.CFrame)
-					task.wait(0.7)
+					task.wait(0.9)
 					if Combat.KillTeleportEnabled then
 						local currentRoot = KillGetLocalRoot()
 						if currentRoot then Net.Teleport(currentRoot, originalCFrame) end
 					end
-					task.wait(1.1)
+					task.wait(1.4)
 				end
 			end
 			killLoopRunning = false
@@ -6102,7 +6222,7 @@ local function PortedSections()
 						local position = targetCrate and AutoGotoCratePosition(targetCrate)
 						if root and position then root.CFrame = CFrame.new(position + Vector3.new(0, 10, 0)) end
 					end
-					task.wait(0.1)
+					task.wait(0.12)
 				end
 				autoGotoCrateRunning = false
 			end)
@@ -6161,7 +6281,7 @@ local function PortedSections()
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		local handle = tool and tool:FindFirstChild("Handle")
 		if not root or not handle then return false end
-		local tween = TweenService:Create(root, TweenInfo.new(0.1, Enum.EasingStyle.Linear), {
+		local tween = TweenService:Create(root, TweenInfo.new(0.16, Enum.EasingStyle.Linear), {
 			CFrame = CFrame.new(handle.Position + Vector3.new(2, 0, 0), handle.Position),
 		})
 		tween:Play()
@@ -6186,7 +6306,7 @@ local function PortedSections()
 		if not id then return false end
 		local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 		local itemRemote = remotes and remotes:FindFirstChild("Item")
-		if itemRemote then itemRemote:FireServer(id) end
+		if itemRemote then Net.FireRemote(itemRemote, id) end
 		local itemGui = handle:FindFirstChild("ItemGui")
 		if itemGui then itemGui.Enabled = false end
 		return true
@@ -6204,16 +6324,16 @@ local function PortedSections()
 						if countdown and countdown >= 1 and countdown <= 3 then
 							local tool = FindClosestGetAllTool()
 							if tool and TweenToGetAllTool(tool) then
-								task.wait(0.2)
+								task.wait(0.25)
 								if Items.GetAllItemsEnabled and tool.Parent then
 									GetAllPickup(tool)
-									task.wait(2)
+									task.wait(2.5)
 								end
 							else
-								task.wait(0.1)
+								task.wait(0.15)
 							end
 						else
-							task.wait(0.1)
+							task.wait(0.15)
 						end
 					end
 					getAllItemsRunning = false
@@ -6246,7 +6366,7 @@ local function PortedSections()
 					end
 				end
 			end
-			task.wait(0.35)
+			task.wait(0.4)
 		end
 	end)
 
@@ -6266,7 +6386,7 @@ local function PortedSections()
 					if object:IsA("BasePart") and object.Name == "Lava" then object:Destroy() end
 				end
 			end
-			task.wait(0.5)
+			task.wait(0.6)
 		end
 	end)
 
@@ -6287,7 +6407,7 @@ local function PortedSections()
 					end
 				end
 			end
-			task.wait(0.5)
+			task.wait(0.6)
 		end
 	end)
 
@@ -6585,7 +6705,7 @@ local function PortedSections()
 			if not LabFireClick(button and button:FindFirstChildOfClass("ClickDetector")) then
 				return false, "ClickDetector missing from button " .. digit .. "."
 			end
-			task.wait(0.15)
+			task.wait(0.16)
 		end
 		local enterButton = buttonsFolder:FindFirstChild("Enter")
 		if not LabFireClick(enterButton and enterButton:FindFirstChildOfClass("ClickDetector")) then
@@ -6616,7 +6736,7 @@ local function PortedSections()
 			createNotification("Open Lab + Teleport", "Reset button or ClickDetector missing.", "Warning")
 			return
 		end
-		task.wait(0.2)
+		task.wait(0.25)
 		local entered, enterError = LabEnterCode(buttonsFolder, code)
 		if not entered then
 			createNotification("Open Lab + Teleport", enterError or "Could not enter the code.", "Warning")
@@ -6640,7 +6760,7 @@ local function PortedSections()
 			createNotification("Open Bunker", "Reset button or ClickDetector missing.", "Warning")
 			return
 		end
-		task.wait(0.2)
+		task.wait(0.25)
 		local entered, enterError = LabEnterCode(buttonsFolder, code)
 		if not entered then
 			createNotification("Open Bunker", enterError or "Could not enter the code.", "Warning")
@@ -6839,7 +6959,7 @@ local function ensureGuiFolder(folder, name)
 	return newFolder
 end
 
-local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 1.5 }
+local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 1.75 }
 
 function ESP.EnsureFolder()
 	ESP.Folder = ensureGuiFolder(ESP.Folder, "Part")
@@ -6970,7 +7090,7 @@ function ESP.Create(targetPlayer)
 				.. '\n<font color="rgb(80,170,255)">Kills: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Kills", "Kill", "KOs" })) .. '</font>'
 				.. '\n<font color="rgb(255,80,80)">Strength: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Power", "Strength", "Slaps" })) .. '</font>'
 				.. '\n<font color="rgb(255,235,70)">Speed: ' .. tostring(ESP.GetSpeed(targetPlayer)) .. '</font>'
-			task.wait(ESP.UpdateInterval or 1.5)
+			task.wait(ESP.UpdateInterval or 1.75)
 		end
 	end)
 end
@@ -7032,8 +7152,8 @@ function UI.SetPlayerStatsESP(state, silent)
 end
 
 local ItemESP = {
-	Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 4,
-	MaxDistance = 700, KnownNameLookup = {}
+	Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 4.5,
+	MaxDistance = 650, KnownNameLookup = {}
 }
 
 ItemESP.Colors = {
@@ -7196,12 +7316,12 @@ function UI.FireRemoteAction(label, remoteName, ...)
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	local remote = remotes and remotes:FindFirstChild(remoteName)
 	if remote and remote:IsA("RemoteEvent") then
-		local ok, err = pcall(function(...) remote:FireServer(...) end, ...)
+		local ok = Net.FireRemote(remote, ...)
 		if ok then
 			createNotification(label, remoteName .. " request sent.", "Success")
 			return true
 		end
-		createNotification(label, "Failed: " .. tostring(err), "Error")
+		createNotification(label, remoteName .. " throttled or failed.", "Warning")
 		return false
 	end
 	createNotification(label, remoteName .. " remote not found.", "Error")
@@ -7419,7 +7539,7 @@ function UI.TryEarlyBusItemLanding(root, itemPart, character, itemObject, telepo
 			if not root.Parent or not itemPart.Parent then return nil end
 			UI.PrepareEarlyBusLandingCharacter(character, root)
 			Teleport.MoveRoot(root, landingCFrame, itemPart.Position)
-			task.wait(attempt == 1 and 0.08 or 0.12)
+			task.wait(attempt == 1 and 0.1 or 0.15)
 			local rootPosition = root.Position
 			local flatRoot = Vector3.new(rootPosition.X, 0, rootPosition.Z)
 			local flatItem = Vector3.new(itemPart.Position.X, 0, itemPart.Position.Z)
@@ -7432,7 +7552,7 @@ function UI.TryEarlyBusItemLanding(root, itemPart, character, itemObject, telepo
 				return landingCFrame
 			end
 		end
-		task.wait(0.08)
+		task.wait(0.1)
 	end
 	return nil
 end
@@ -7454,7 +7574,7 @@ function UI.TeleportToEarlyBusPriorityItem(forceRestart)
 				Items.RebuildSearchCache()
 				itemName, itemCFrame, itemPosition, itemObject, itemPart = UI.FindEarlyBusPriorityLandingTarget()
 				if itemName and itemPart and isSameItemStillThere(itemObject, itemPart, itemName) then break end
-				task.wait(0.1)
+				task.wait(0.12)
 			until os.clock() >= findUntil
 			if itemName and itemPart and isSameItemStillThere(itemObject, itemPart, itemName) then
 				local character, root = Wait.ForCharacter(player, 5)
@@ -7516,7 +7636,7 @@ function UI.RunAutoEarlyBusJump()
 	UI.AutoEarlyBusJumpThread = task.spawn(function()
 		while UI.AutoEarlyBusJumpEnabled do
 			local inBus = UI.IsLocalPlayerInBus()
-			if inBus and not UI.AutoEarlyBusJumpFiredInBus and os.clock() - (UI.LastAutoEarlyBusJumpAt or 0) >= 1 then
+			if inBus and not UI.AutoEarlyBusJumpFiredInBus and os.clock() - (UI.LastAutoEarlyBusJumpAt or 0) >= 1.2 then
 				if UI.FireEarlyBusJump() then
 					UI.AutoEarlyBusJumpFiredInBus = true
 					UI.LastAutoEarlyBusJumpAt = os.clock()
@@ -7524,7 +7644,7 @@ function UI.RunAutoEarlyBusJump()
 			elseif not inBus and not UI.JumpBusExitSent then
 				UI.AutoEarlyBusJumpFiredInBus = false
 			end
-			task.wait(0.15)
+			task.wait(0.2)
 		end
 		UI.AutoEarlyBusJumpThread = nil
 		UI.AutoEarlyBusJumpFiredInBus = false
@@ -7684,7 +7804,7 @@ end
 							else
 								Items.TeleportTo(itemName)
 							end
-							task.delay(0.6, function()
+							task.delay(0.8, function()
 								if TeleportMenu.ActiveTab == "Items" then
 									TeleportMenu.LastRowsSignature = nil
 									renderTeleportMenuRows()
@@ -8399,7 +8519,7 @@ AddToggle(TabMain, "Early Bus YEET", "YEETS U OUT OF BUS LIKE A MAD TRUCK DRIVER
 AddToggle(TabMain, "Infinite yeet", "Lets you jump INFINITE", false, UI.SetInfiniteJump, "InfiniteJump")
 AddToggle(TabMain, "Instant Landing", "SNAPS U TO THE CRYSTAL THE SECOND U LAND", false, UI.SetInstantLand, "InstantLand")
 AddToggle(TabMain, "Walk Speed", "CFrame stepper, WalkSpeed stays 16, per-frame delta capped", false, Speed.SetEnabled, "WalkSpeed")
-AddSlider(TabMain, "Walk Speed Value", "How fast the stepper pushes u (cap bites around 120)", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
+AddSlider(TabMain, "Walk Speed Value", "How fast the stepper pushes u (cap bites around 110)", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
 AddToggle(TabMain, "Player Stats ESP", "ESP = ENABLED", false, UI.SetPlayerStatsESP, "PlayerESP")
 AddToggle(TabMain, "Item ESP", "ESP ENABLED", false, UI.SetItemESP, "ItemESP")
 AddToggle(TabMain, "Auto Rejoin", "Rejoins after death or disconnect", false, UI.SetAutoRejoin, "AutoRejoin")
@@ -8512,7 +8632,7 @@ AddButton(TabSettings, "Network profile: safe", "Slowest, most vanilla-looking t
 	createNotification("Network", "Safe profile active.", "Success")
 end)
 
-AddButton(TabSettings, "Network profile: fast", "Old throughput, still no velocity slams", "gauge", function()
+AddButton(TabSettings, "Network profile: fast", "More throughput, still no velocity slams", "gauge", function()
 	Net.SetMode("fast")
 	createNotification("Network", "Fast profile — more kicks possible.", "Info")
 end)
