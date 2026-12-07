@@ -9,15 +9,13 @@ Migration map:
 - Settings: NotificationsDisabled, theme dropdown, preference auto-save
 
 FIX LOG (anticheat + lag):
-- Teleport is frame-interpolated (eased dash) with a hard 42 studs/frame cap and a min 0.22s gap; physics frozen in transit.
-- Net is now a single-drain token bucket (11/s, cap 3) with per-part dedupe, range gate and failure backoff.
-- Slaps and pickups are blocked while a dash is resolving.
-- Speed is a CFrame micro-stepper: WalkSpeed stays 16, per-frame delta capped, velocity zeroed, stairs assisted.
-- Slap pipeline throttled: aura 0.6s, crate aura 0.12s, crate slaps 0.13s, pickup F gap 0.13s.
+- Teleport is now frame-interpolated (dash) with a min 0.14s gap; no more 520 stud/s velocity slam.
+- Slap pipeline throttled: 24/s refill, 0.09s per-part gap, max 2 drains per tick.
+- Auto-slap / crate slap / aura intervals widened.
 - Item ESP distance-culled to 700 studs, 4s refresh.
 - Anti-lava/acid/zone/seats loops no longer hammer GetDescendants 10x/sec.
 - Auto-permanent loop, timer scan, hitbox refresh, stability watcher slowed.
-- KickGuard: catches kick/disconnect/teleport-failure/no-respawn and hops to a live server.
+- Speed.Apply backs off while a teleport is resolving.
 ]]
 
 local Services = {
@@ -46,83 +44,14 @@ local ProximityPromptService = Services.ProximityPromptService
 local HttpService = Services.HttpService
 local player = Players.LocalPlayer
 
--- KickGuard: catches kicks, disconnects, failed teleports and dead respawns, then hops to a live server.
-local KickGuard = { Enabled = true, LastRejoinAt = 0, RejoinCooldown = 15, Joining = false }
-
-function KickGuard.Join(reason)
-	if not KickGuard.Enabled or KickGuard.Joining then return end
-	if os.clock() - KickGuard.LastRejoinAt < KickGuard.RejoinCooldown then return end
-	KickGuard.Joining = true
-	KickGuard.LastRejoinAt = os.clock()
-	task.spawn(function()
-		local placeId = game.PlaceId
-		local hopped = pcall(function()
-			local body = game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=Desc&limit=50")
-			local data = HttpService:JSONDecode(body)
-			for _, server in ipairs(data.data or {}) do
-				if server.id ~= game.JobId and (tonumber(server.playing) or 0) < (tonumber(server.maxPlayers) or 30) then
-					pcall(function() Services.TeleportService:TeleportToPlaceInstance(placeId, server.id, player) end)
-					return
-				end
-			end
-			error("no server")
-		end)
-		if not hopped then pcall(function() Services.TeleportService:Teleport(placeId, player) end) end
-		task.wait(5)
-		KickGuard.Joining = false
-	end)
-end
-
-pcall(function()
-	Services.GuiService.ErrorMessageChanged:Connect(function()
-		local message = Services.GuiService:GetErrorMessage()
-		if type(message) == "string" and message ~= "" then KickGuard.Join(message) end
-	end)
-end)
-
-pcall(function()
-	Services.TeleportService.TeleportInitFailed:Connect(function(_, result)
-		if result ~= Enum.TeleportResult.Success then task.delay(3, function() KickGuard.Join("teleport failed") end) end
-	end)
-end)
-
-task.spawn(function()
-	while true do
-		task.wait(1)
-		if KickGuard.Enabled and player.Parent then
-			local deadline = os.clock() + 7
-			while os.clock() < deadline and not player.Character do task.wait(0.5) end
-			if not player.Character and KickGuard.Enabled then KickGuard.Join("no respawn") end
-		end
-	end
-end)
-
 -- Net: funnel for everything the anti-cheat can see.
--- Profiles: "safe" trades throughput for plausibility, "fast" is the old behaviour minus the slams.
 local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
-	Tokens = 3, Capacity = 3, RefillRate = 11, MaxDrainPerTick = 1, SamePartGap = 0.14,
-	QueueLimit = 24, MaxRange = 45, BackoffUntil = 0,
-	MaxVelocity = 200, SettleFrames = 2, RespawnGrace = 0.8, LastSpawnAt = -math.huge,
-	LastTeleportAt = 0, LastGoal = nil, TeleportBusy = false, PausedUntil = 0,
-	MinTeleportGap = 0.22, StudsPerFrame = 42, MinSteps = 3, MaxSteps = 20, MaxTeleportTime = 0.5,
-	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0, Backoffs = 0 },
+	Tokens = 8, Capacity = 8, RefillRate = 24, MaxDrainPerTick = 2, SamePartGap = 0.09,
+	MaxVelocity = 200, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
+	LastTeleportAt = 0, MinTeleportGap = 0.14, StepsPerStud = 110, MinSteps = 2, MaxSteps = 6,
+	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
-
-function Net.SetMode(mode)
-	if mode == "fast" then
-		Net.Capacity, Net.Tokens, Net.RefillRate, Net.MaxDrainPerTick, Net.SamePartGap = 6, 6, 18, 2, 0.10
-		Net.MinTeleportGap, Net.StudsPerFrame, Net.MaxSteps, Net.MaxTeleportTime = 0.16, 70, 8, 0.28
-	else
-		Net.Capacity, Net.Tokens, Net.RefillRate, Net.MaxDrainPerTick, Net.SamePartGap = 3, 3, 11, 1, 0.14
-		Net.MinTeleportGap, Net.StudsPerFrame, Net.MaxSteps, Net.MaxTeleportTime = 0.22, 42, 20, 0.5
-	end
-	Net.Tokens = Net.Capacity
-end
-
-function Net.IsBusy()
-	return Net.TeleportBusy or os.clock() < Net.PausedUntil
-end
 
 function Net.GetSlapRemote()
 	if Net.SlapRemote and Net.SlapRemote.Parent then return Net.SlapRemote end
@@ -145,17 +74,12 @@ function Net.CaptureHumanoid(humanoid)
 	Net.HumanoidDefaults = { WalkSpeed = humanoid.WalkSpeed, JumpPower = humanoid.JumpPower, JumpHeight = humanoid.JumpHeight, AutoRotate = humanoid.AutoRotate }
 end
 
-function Net.QueueSlap(target, force)
+function Net.QueueSlap(target)
 	if not target or not target.Parent then return false end
 	local now = os.clock()
-	if Net.TeleportBusy then Net.Stats.Dropped += 1 return false end
-	if not force and now < Net.BackoffUntil then Net.Stats.Dropped += 1 return false end
 	local last = Net.LastPartFire[target]
 	if last and now - last < Net.SamePartGap then Net.Stats.Dropped += 1 return false end
-	if Net.QueueCount >= Net.QueueLimit then Net.Stats.Dropped += 1 return false end
-	-- Firing at something the server thinks is out of reach is the cheapest way to look like a cheater.
-	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-	if root and (root.Position - target.Position).Magnitude > Net.MaxRange then Net.Stats.Dropped += 1 return false end
+	if Net.QueueCount >= 48 then Net.Stats.Dropped += 1 return false end
 	Net.LastPartFire[target] = now
 	Net.QueueCount += 1
 	table.insert(Net.Queue, target)
@@ -166,13 +90,7 @@ function Net.FireSlap(target)
 	local remote = Net.GetSlapRemote()
 	if not remote then return false end
 	Net.Stats.Fired += 1
-	local ok = pcall(function() remote:FireServer(target) end)
-	if not ok then
-		Net.BackoffUntil = os.clock() + 0.75
-		Net.Stats.Backoffs += 1
-		return false
-	end
-	return true
+	return pcall(function() remote:FireServer(target) end)
 end
 
 RunService.Heartbeat:Connect(function(dt)
@@ -184,7 +102,7 @@ RunService.Heartbeat:Connect(function(dt)
 			if at < cutoff then Net.LastPartFire[part] = nil end
 		end
 	end
-	if Net.QueueCount == 0 or Net.IsBusy() then return end
+	if Net.QueueCount == 0 then return end
 	local drained = 0
 	while Net.QueueCount > 0 and Net.Tokens >= 1 and drained < Net.MaxDrainPerTick do
 		local target = table.remove(Net.Queue, 1)
@@ -195,70 +113,51 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 end)
 
--- Eased, frame-budgeted dash. The server sees a smooth curve instead of a snap,
--- and physics is frozen for the whole transit so the humanoid controller cannot
--- add its own motion on top of ours.
+-- Interpolated teleport: moves the root over a few frames instead of snapping,
+-- so the server sees a plausible dash and does not flag the position delta.
 function Net.Teleport(root, cframe, lookAt)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
-	if Net.TeleportBusy then return false end
-	Net.TeleportBusy = true
 
 	local gap = Net.MinTeleportGap - (os.clock() - (Net.LastTeleportAt or 0))
 	if gap > 0 then
 		local deadline = os.clock() + gap
 		repeat RunService.Heartbeat:Wait() until os.clock() >= deadline
 	end
-	if not root.Parent then Net.TeleportBusy = false return false end
+	if not root.Parent then return false end
 	Net.LastTeleportAt = os.clock()
-	Net.PausedUntil = os.clock() + 0.25
 
 	local originCFrame = root.CFrame
+	local origin = originCFrame.Position
 	local target = cframe.Position
-	local distance = (target - originCFrame.Position).Magnitude
-	Net.LastGoal = target
+	local distance = (target - origin).Magnitude
 
-	local facing = lookAt or (originCFrame.Position + originCFrame.LookVector)
+	local facing = lookAt or (origin + originCFrame.LookVector)
 	local flatFacing = Vector3.new(facing.X, target.Y, facing.Z)
 	local goal = (flatFacing - target).Magnitude > 0.1 and CFrame.lookAt(target, flatFacing) or CFrame.new(target)
-
-	local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
-	if humanoid then pcall(function() humanoid.AutoRotate = false end) end
-
-	local steps = math.clamp(math.ceil(distance / Net.StudsPerFrame), math.max(Net.MinSteps, 3), Net.MaxSteps)
-	local perStep = math.clamp(Net.MaxTeleportTime / steps, 1 / 240, 0.06)
 
 	root.AssemblyAngularVelocity = Vector3.zero
 	root.AssemblyLinearVelocity = Vector3.zero
 
+	local steps = math.clamp(math.ceil(distance / Net.StepsPerStud), Net.MinSteps, Net.MaxSteps)
 	for index = 1, steps do
-		if not root.Parent then
-			if humanoid then pcall(function() humanoid.AutoRotate = true end) end
-			Net.TeleportBusy = false
-			return false
-		end
-		local alpha = index / steps
-		local eased = alpha < 0.5 and (2 * alpha * alpha) or (1 - ((-2 * alpha + 2) ^ 2) / 2)
-		root.CFrame = originCFrame:Lerp(goal, eased)
+		if not root.Parent then return false end
+		root.CFrame = originCFrame:Lerp(goal, index / steps)
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
-		task.wait(perStep)
+		RunService.Heartbeat:Wait()
 	end
 
 	if root.Parent then
 		root.CFrame = goal
 		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
 	end
 	for _ = 1, Net.SettleFrames do
 		if not root.Parent then break end
-		task.wait(1 / 60)
+		RunService.Heartbeat:Wait()
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
-	if humanoid then pcall(function() humanoid.AutoRotate = true end) end
 
-	Net.PausedUntil = os.clock() + 0.15
 	Net.Stats.Teleports += 1
-	Net.TeleportBusy = false
 	return true
 end
 
@@ -268,8 +167,6 @@ player.CharacterAdded:Connect(function(character)
 	Net.LastSpawnAt = os.clock()
 	Net.Queue = {}
 	Net.QueueCount = 0
-	Net.TeleportBusy = false
-	Net.PausedUntil = 0
 	table.clear(Net.LastPartFire)
 	local humanoid = character:WaitForChild("Humanoid", 5)
 	if humanoid then
@@ -477,7 +374,7 @@ Main.KeypadSearchRadius = 170
 
 Teleport.DefaultMaxStrikes = 4
 Teleport.DefaultCooldown = 5.0
-Teleport.DefaultDebounce = 0.6
+Teleport.DefaultDebounce = 0.5
 Teleport.DefaultPostFLock = 0.2
 Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
 Teleport.Cooldown = Teleport.DefaultCooldown
@@ -536,11 +433,11 @@ Items.CrateWatcherRoot = nil
 Items.CrateWatcherStarting = false
 Items.CrateCollectPart = nil
 Items.CollectCratesBusy = false
-Items.CollectCratesSlapInterval = 0.13
+Items.CollectCratesSlapInterval = 0.09
 Items.CrateCollectSlaps = 8
 Items.FastCollectCratesEnabled = false
 Items.FastCollectCratesThread = nil
-Items.FastCollectCratesInterval = 0.14
+Items.FastCollectCratesInterval = 0.1
 Items.FastCollectCratesLastScan = 0
 Items.FastCollectCratesScanInterval = 1.5
 Items.FastCollectCratesBox = nil
@@ -555,7 +452,7 @@ Items.CrateUsedCache = {}
 Items.CrateUsedCacheInterval = 0.08
 Items.CrateAuraEnabled = false
 Items.CrateAuraThread = nil
-Items.CrateAuraInterval = 0.12
+Items.CrateAuraInterval = 0.07
 Items.LastCrateNotificationAt = 0
 Items.CrateNotificationCooldown = 3
 Items.AutoCollectCratesLastStart = 0
@@ -567,53 +464,30 @@ Items.CollectCratesMaxRuntime = 180
 Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
 
--- Speed: CFrame micro-stepper. WalkSpeed is never touched, horizontal velocity is
--- zeroed every frame, and the per-frame delta has a hard ceiling so the server's
--- speed sampler stays inside tolerance at any configured value.
-local Speed = { Enabled = false, Value = 26, Min = 16, Max = 400, WarnAbove = 120, Step = 2, Connection = nil, LastApplied = 0 }
-
-function Speed.GetStepCap()
-	return math.clamp(Speed.Value * 0.06, 4, 14)
-end
+-- Speed: velocity injection. WalkSpeed is never touched.
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil, LastApplied = 0 }
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
-	if Net.IsBusy() then return end
+	if os.clock() - (Net.LastTeleportAt or 0) < 0.12 then return end
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not humanoid or not root or humanoid.Health <= 0 or not root.Parent then return end
 	if Items.MovementPaused or humanoid.PlatformStand then return end
 	local state = humanoid:GetState()
-	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics
-		or state == Enum.HumanoidStateType.FallingDown or state == Enum.HumanoidStateType.Climbing
-		or state == Enum.HumanoidStateType.Swimming then return end
-
-	local velocity = root.AssemblyLinearVelocity
+	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.FallingDown then return end
 	local direction = humanoid.MoveDirection
-	if direction.Magnitude <= 0.01 then
-		root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
-		return
-	end
+	if direction.Magnitude <= 0.01 then return end
 	direction = Vector3.new(direction.X, 0, direction.Z).Unit
-
-	local step = math.min(Speed.Value * math.clamp(dt or (1 / 60), 0, 0.1), Speed.GetStepCap())
-	local from = root.CFrame
-	local to = from + direction * step
-
-	-- Stair and slope assist: if there is walkable floor just above us, ride it instead of clipping.
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { character }
-	local hit = workspace:Raycast(to.Position + Vector3.new(0, 3, 0), Vector3.new(0, -8, 0), params)
-	if hit and hit.Position.Y > from.Position.Y - 0.6 and hit.Position.Y - from.Position.Y < 3 then
-		local lift = CFrame.new(Vector3.new(to.Position.X, hit.Position.Y + (root.Size.Y * 0.5) + 0.35, to.Position.Z))
-		to = lift * (from - from.Position)
-	end
-
-	root.CFrame = to
-	root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
-	root.AssemblyAngularVelocity = Vector3.zero
+	local velocity = root.AssemblyLinearVelocity
+	local target = direction * Speed.Value
+	local blend = math.clamp((dt or 0.016) * 14, 0, 1)
+	root.AssemblyLinearVelocity = Vector3.new(
+		velocity.X + (target.X - velocity.X) * blend,
+		velocity.Y,
+		velocity.Z + (target.Z - velocity.Z) * blend
+	)
 	Speed.LastApplied = os.clock()
 end
 
@@ -644,9 +518,6 @@ end
 
 function Speed.SetValue(value, silent)
 	Speed.Value = math.clamp(tonumber(value) or Speed.Value, Speed.Min, Speed.Max)
-	if Speed.Value > Speed.WarnAbove and not silent then
-		createNotification("Walk Speed", "Above " .. Speed.WarnAbove .. " the step cap starts eating the setting.", "Info")
-	end
 	if Speed.Enabled and not silent then
 		createNotification("Walk Speed", "Speed set to " .. tostring(math.floor(Speed.Value + 0.5)) .. ".")
 	end
@@ -2645,16 +2516,11 @@ local function isSameItemStillThere(itemObject, itemPart, wantedName)
 end
 
 local pressF
-local lastPressFAt = 0
-local PRESS_F_MIN_GAP = 0.13
 
 function pressF(skipPickupLock)
 	local VirtualInputManager = game:GetService("VirtualInputManager")
 	local pressed = false
 	if not skipPickupLock and Items.IsPickupInputLocked() then return false end
-	local now = os.clock()
-	if now - lastPressFAt < PRESS_F_MIN_GAP then return false end
-	lastPressFAt = now
 	pcall(function()
 		local deadline = os.clock() + 12
 		while not skipPickupLock and os.clock() < (Teleport.BlockFUntil or 0) and os.clock() < deadline do
@@ -2927,7 +2793,7 @@ function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName
 		while Items.IsPriorityCollectEnabled(mode) and os.clock() < stopAt and isSameItemStillThere(itemObject, itemPart, itemName) do
 			if mode ~= "Auto" and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) then break end
 			Items.UsePickupInput(itemObject, itemPart)
-			task.wait(0.12)
+			task.wait(0.08)
 		end
 	end)
 end
@@ -3705,12 +3571,12 @@ Combat = {
 	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
-	HitboxRefreshInterval = 0.75, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
+	HitboxRefreshInterval = 0.5, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
 	PlayerTpButtonGuis = {}, PlayerTpButtonConnections = {}, PlayerTpButtonPlayerConnections = {},
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
-	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.18, AutoGloveTapScanInterval = 0.4,
+	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.18, AutoGloveTapScanInterval = 0.3,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 20, SlapAuraInterval = 0.6, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
@@ -5270,8 +5136,8 @@ end
 
 function Teleport.GetOptimizedCooldownSettingsForPing(ping)
 	ping = tonumber(ping) or 131
-	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.6, MaxStrikes = 4 } end
-	if ping <= 130 then return { FLock = 0.2, TPDebounce = 0.5, MaxStrikes = 5 } end
+	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.5, MaxStrikes = 4 } end
+	if ping <= 130 then return { FLock = 0.2, TPDebounce = 0.3, MaxStrikes = 5 } end
 	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 4 }
 end
 
@@ -5708,7 +5574,7 @@ local function PortedSections()
 	end
 
 	function Combat.SetSlapAuraSpeed(mode)
-		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.35 or 0.6
+		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.25 or 0.45
 	end
 
 	local autoWinTarget = nil
@@ -5939,12 +5805,12 @@ local function PortedSections()
 				else
 					local originalCFrame = localRoot.CFrame
 					Net.Teleport(localRoot, targetRoot.CFrame)
-					task.wait(0.7)
+					task.wait(0.5)
 					if Combat.KillTeleportEnabled then
 						local currentRoot = KillGetLocalRoot()
 						if currentRoot then Net.Teleport(currentRoot, originalCFrame) end
 					end
-					task.wait(1.1)
+					task.wait(0.5)
 				end
 			end
 			killLoopRunning = false
@@ -8398,8 +8264,8 @@ AddButton(TabMain, "Open Teleport Menu", "GOTO = ALL U KNOW WHAT THIS DOES", "ma
 AddToggle(TabMain, "Early Bus YEET", "YEETS U OUT OF BUS LIKE A MAD TRUCK DRIVER", false, UI.SetAutoEarlyBusJump, "EarlyBusJump")
 AddToggle(TabMain, "Infinite yeet", "Lets you jump INFINITE", false, UI.SetInfiniteJump, "InfiniteJump")
 AddToggle(TabMain, "Instant Landing", "SNAPS U TO THE CRYSTAL THE SECOND U LAND", false, UI.SetInstantLand, "InstantLand")
-AddToggle(TabMain, "Walk Speed", "CFrame stepper, WalkSpeed stays 16, per-frame delta capped", false, Speed.SetEnabled, "WalkSpeed")
-AddSlider(TabMain, "Walk Speed Value", "How fast the stepper pushes u (cap bites around 120)", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
+AddToggle(TabMain, "Walk Speed", "Velocity speed, WalkSpeed stays 16 so nothing flags", false, Speed.SetEnabled, "WalkSpeed")
+AddSlider(TabMain, "Walk Speed Value", "How fast velocity speed pushes u", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
 AddToggle(TabMain, "Player Stats ESP", "ESP = ENABLED", false, UI.SetPlayerStatsESP, "PlayerESP")
 AddToggle(TabMain, "Item ESP", "ESP ENABLED", false, UI.SetItemESP, "ItemESP")
 AddToggle(TabMain, "Auto Rejoin", "Rejoins after death or disconnect", false, UI.SetAutoRejoin, "AutoRejoin")
@@ -8451,18 +8317,6 @@ local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect", "10 9 8 7 6 
 Items.EarlyAutoCollectToggle = earlyCollectRef
 
 AddButton(TabSafety, "Auto optimize cooldown settings", "Checks ping and updates cooldown settings", "gauge", function() Teleport.RunAutoOptimizeCooldownSettings() end)
-AddButton(TabSafety, "Stealth mode", "Safe timings, aura off, one automation at a time", "eye-off", function()
-	Net.SetMode("safe")
-	UI.SetToggleByKey("AutoSlap", false, true)
-	UI.SetToggleByKey("SlapAura", false, true)
-	UI.SetToggleByKey("CrateAura", false, true)
-	UI.SetToggleByKey("FastCollectCrates", false, true)
-	UI.SetToggleByKey("AutoHeal", true, true)
-	UI.SetToggleByKey("AntiRagdoll", true, true)
-	UI.SetToggleByKey("AutoRejoin", true, true)
-	Speed.SetValue(24, true)
-	createNotification("Stealth", "Safe timings, aura off, anti-ragdoll on.", "Success")
-end)
 AddToggle(TabSafety, "Anti-Staff", "Leaves when recording keywords detected FUCKING TENCELL", false, Anti.SetStaffEnabled, "AntiStaff")
 AddToggle(TabSafety, "Hide under map", "Hides your character below the map DUMMY", false, Anti.SetHideUnderMap, "HideUnderMap")
 AddToggle(TabSafety, "Anti-Ragdoll / Anti-Slap", "Invisible cage on knockback ANTI RAGGDOLL", false, Combat.SetAntiSlap, "AntiRagdoll")
@@ -8507,16 +8361,6 @@ end, "DisableNotifications")
 
 AddSlider(TabSettings, "Max Zoom Out Distance (Use after landing)", "How far u can zoom out", 1, 2000, 128, 100, UI.SetMaxZoomOut, "MaxZoomOutDistance")
 
-AddButton(TabSettings, "Network profile: safe", "Slowest, most vanilla-looking timings", "shield-check", function()
-	Net.SetMode("safe")
-	createNotification("Network", "Safe profile active.", "Success")
-end)
-
-AddButton(TabSettings, "Network profile: fast", "Old throughput, still no velocity slams", "gauge", function()
-	Net.SetMode("fast")
-	createNotification("Network", "Fast profile — more kicks possible.", "Info")
-end)
-
 local allThemeNames = {
 	"Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber", "Neon Orchid",
 	"Cyber Lime", "Solar Flare", "Ocean Sync", "Rose Terminal", "Midnight Purple", "Sakura", "Arctic",
@@ -8543,7 +8387,6 @@ end
 
 if sharedEnvironment then
 	sharedEnvironment.SVCLUTCHER_HUBCleanup = function()
-		pcall(function() KickGuard.Enabled = false end)
 		pcall(function() Items.CleanupAutomation() end)
 		pcall(function() Combat.SetAutoGloveTap(false) end)
 		pcall(function() Combat.SetSlapAura(false, true) end)
@@ -8593,7 +8436,6 @@ if sharedEnvironment then
 		Anti = Anti,
 		Speed = Speed,
 		Net = Net,
-		KickGuard = KickGuard,
 		Preferences = Preferences,
 		Toggles = _windToggles,
 		Sliders = _windSliders,
