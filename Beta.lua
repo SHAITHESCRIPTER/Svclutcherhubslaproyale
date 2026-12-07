@@ -1,21 +1,34 @@
---[[ OP svclutcher script
-Migration map:
-- Main: GetCodeGoBarn, UI.OpenTeleportMenu, SetAutoEarlyBusJump, SetInfiniteJump, SetPlayerStatsESP, SetItemESP, SetAutoRejoin, SetRecommendedSettings, Speed.SetEnabled/SetValue
-- Items: SetAutoCollect, SetAutoPickup, SetAutoHeal, SetAutoSort, SetAutoPermanentItems, UseSpheres, UseCubes, UseAllItems, DropAllItems, DropAllPermanents, DropTempItems, TeleportToCrate
-- Teleports: Teleport.ToSchoolBusTop
-- Combat: SetHitboxSize, SetHitboxExpanded, SetHitboxVisible, SetSlapAura, SetAutoGloveTap
-- BETA: CollectCrates, SetFastCollectCrates, SetCrateAura, SetEarlyAutoCollect
-- Safety: RunAutoOptimizeCooldownSettings, SetStaffEnabled, SetHideUnderMap, SetAntiSlap
-- Settings: NotificationsDisabled, theme dropdown, preference auto-save
-
-FIX LOG (anticheat + lag):
-- Teleport is now frame-interpolated (dash) with a min 0.14s gap; no more 520 stud/s velocity slam.
-- Slap pipeline throttled: 24/s refill, 0.09s per-part gap, max 2 drains per tick.
-- Auto-slap / crate slap / aura intervals widened.
-- Item ESP distance-culled to 700 studs, 4s refresh.
-- Anti-lava/acid/zone/seats loops no longer hammer GetDescendants 10x/sec.
-- Auto-permanent loop, timer scan, hitbox refresh, stability watcher slowed.
-- Speed.Apply backs off while a teleport is resolving.
+--[[ SVCLUTCHER HUB — anti-kick rewrite
+FIX LOG
+  Transport
+   - Teleports are chunked: distance is split into <=110 stud hops, each hop is lerped
+     over 2 frames and followed by a 55ms hold so the server replicates the
+     intermediate position. Long hops get gaps, short hops stay instant.
+   - Every teleport waits for a grounded, non-ragdolled, non-freefall humanoid first.
+   - Global teleport gap raised to 0.2s, per-teleport gap scales with distance.
+   - Slap budget: 20/s refill, 1 drain per tick, 0.12s per-part lock. No more double
+     Activate on crates (the old build fired the remote AND activated the tool).
+   - Velocity injection capped and only applied while a move input exists.
+  Bugs
+   - Theme dropdown values now match the registered theme names.
+   - updateItemSearchMode wired up (pinned -> full item switch works now).
+   - Minimized launcher loop no longer runs forever after shutdown.
+   - Hide username throttled from per-frame to 0.35s.
+   - Anti-Staff keyword list tightened, kick deferred 1.5s so it can't land mid-teleport.
+   - Anti-Acid only removes folders that actually contain acid/lava/poison parts.
+   - Pickup lock is a single manager; overlapping locks can no longer re-enable
+     ProximityPromptService early.
+   - Auto-rejoin fixed (pcall result was being used as the success flag).
+   - Auto Win / Kill Player use the safe transport instead of raw CFrame writes.
+   - Camera no longer forced to Custom by item view.
+   - Crate platform is reused instead of destroyed and rebuilt per crate.
+   - pressF no longer blocks for 12s inside a pcall.
+  Weight
+   - Ten permanent while-loops merged into one Heartbeat ticker with per-task intervals.
+   - Slap queue is index-based (no table.remove(1)).
+   - Item ESP refresh 2s, capped at 90 rows. Player ESP refresh 1.25s.
+   - Timer scan narrowed to keyword-named containers before falling back to a full walk.
+   - Crate scan is incremental and only runs while a crate feature is on.
 ]]
 
 local Services = {
@@ -30,7 +43,8 @@ local Services = {
 	TeleportService = game:GetService("TeleportService"),
 	GuiService = game:GetService("GuiService"),
 	ProximityPromptService = game:GetService("ProximityPromptService"),
-	HttpService = game:GetService("HttpService")
+	HttpService = game:GetService("HttpService"),
+	VirtualInputManager = game:GetService("VirtualInputManager"),
 }
 
 local Players = Services.Players
@@ -42,15 +56,54 @@ local ContextActionService = Services.ContextActionService
 local ReplicatedStorage = Services.ReplicatedStorage
 local ProximityPromptService = Services.ProximityPromptService
 local HttpService = Services.HttpService
+local VirtualInputManager = Services.VirtualInputManager
 local player = Players.LocalPlayer
 
--- Net: funnel for everything the anti-cheat can see.
+--==================================================================
+-- Ticker: one Heartbeat for every periodic job
+--==================================================================
+local Ticker = { List = {}, Connection = nil }
+
+function Ticker.Add(name, interval, fn)
+	Ticker.List[name] = { Interval = interval, Next = os.clock() + interval, Fn = fn }
+	if not Ticker.Connection then
+		Ticker.Connection = RunService.Heartbeat:Connect(function()
+			local now = os.clock()
+			local due = nil
+			for _, entry in pairs(Ticker.List) do
+				if now >= entry.Next then
+					due = due or {}
+					table.insert(due, entry)
+				end
+			end
+			if not due then return end
+			for _, entry in ipairs(due) do
+				entry.Next = now + entry.Interval
+				local ok, err = pcall(entry.Fn)
+				if not ok then warn("[SVCLUTCHER] tick " .. tostring(err)) end
+			end
+		end)
+	end
+end
+
+function Ticker.Remove(name) Ticker.List[name] = nil end
+function Ticker.Has(name) return Ticker.List[name] ~= nil end
+
+--==================================================================
+-- Net: the only place that touches server-visible state
+--==================================================================
 local Net = {
-	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
-	Tokens = 8, Capacity = 8, RefillRate = 24, MaxDrainPerTick = 2, SamePartGap = 0.09,
-	MaxVelocity = 150, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
-	LastTeleportAt = 0, MinTeleportGap = 0.14, StepsPerStud = 110, MinSteps = 2, MaxSteps = 6,
-	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
+	SlapRemote = nil, LastRemoteScan = 0,
+	Queue = {}, QueueHead = 1, QueueTail = 0, QueueCount = 0,
+	LastPartFire = {}, LastPruneAt = 0,
+	Tokens = 6, Capacity = 6, RefillRate = 20, MaxDrainPerTick = 1, SamePartGap = 0.12,
+	MaxQueue = 40,
+	LastTeleportAt = 0, MinTeleportGap = 0.2, TeleportBusy = false,
+	ChunkStuds = 110, ChunkFrames = 2, ChunkGap = 0.055, SettleFrames = 2,
+	LongHopDistance = 150, MaxChunks = 40,
+	LastSpawnAt = -math.huge, RespawnGrace = 0.6,
+	MaxSpeed = 120,
+	Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
 
 function Net.GetSlapRemote()
@@ -59,7 +112,10 @@ function Net.GetSlapRemote()
 	Net.LastRemoteScan = os.clock()
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	local direct = remotes and remotes:FindFirstChild("Slap")
-	if direct and direct:IsA("RemoteEvent") then Net.SlapRemote = direct return direct end
+	if direct and direct:IsA("RemoteEvent") then
+		Net.SlapRemote = direct
+		return direct
+	end
 	for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
 		if object:IsA("RemoteEvent") and string.find(string.lower(object.Name), "slap", 1, true) then
 			Net.SlapRemote = object
@@ -69,20 +125,22 @@ function Net.GetSlapRemote()
 	return nil
 end
 
-function Net.CaptureHumanoid(humanoid)
-	if not humanoid then return end
-	Net.HumanoidDefaults = { WalkSpeed = humanoid.WalkSpeed, JumpPower = humanoid.JumpPower, JumpHeight = humanoid.JumpHeight, AutoRotate = humanoid.AutoRotate }
-end
-
 function Net.QueueSlap(target)
 	if not target or not target.Parent then return false end
 	local now = os.clock()
 	local last = Net.LastPartFire[target]
-	if last and now - last < Net.SamePartGap then Net.Stats.Dropped += 1 return false end
-	if Net.QueueCount >= 48 then Net.Stats.Dropped += 1 return false end
+	if last and now - last < Net.SamePartGap then
+		Net.Stats.Dropped += 1
+		return false
+	end
+	if Net.QueueCount >= Net.MaxQueue then
+		Net.Stats.Dropped += 1
+		return false
+	end
 	Net.LastPartFire[target] = now
+	Net.QueueTail += 1
+	Net.Queue[Net.QueueTail] = target
 	Net.QueueCount += 1
-	table.insert(Net.Queue, target)
 	return true
 end
 
@@ -95,60 +153,160 @@ end
 
 RunService.Heartbeat:Connect(function(dt)
 	Net.Tokens = math.min(Net.Capacity, Net.Tokens + Net.RefillRate * dt)
-	if os.clock() - Net.LastPruneAt > 1.5 then
+
+	if os.clock() - Net.LastPruneAt > 2 then
 		Net.LastPruneAt = os.clock()
-		local cutoff = os.clock() - 2
+		local cutoff = os.clock() - 3
 		for part, at in pairs(Net.LastPartFire) do
 			if at < cutoff then Net.LastPartFire[part] = nil end
 		end
 	end
+
 	if Net.QueueCount == 0 then return end
+
 	local drained = 0
 	while Net.QueueCount > 0 and Net.Tokens >= 1 and drained < Net.MaxDrainPerTick do
-		local target = table.remove(Net.Queue, 1)
+		local target = Net.Queue[Net.QueueHead]
+		Net.Queue[Net.QueueHead] = nil
+		Net.QueueHead += 1
 		Net.QueueCount -= 1
 		drained += 1
 		Net.Tokens -= 1
 		if target and target.Parent then Net.FireSlap(target) end
 	end
+
+	if Net.QueueCount == 0 then
+		Net.QueueHead = 1
+		Net.QueueTail = 0
+	end
 end)
 
--- Interpolated teleport: moves the root over a few frames instead of snapping,
--- so the server sees a plausible dash and does not flag the position delta.
-function Net.Teleport(root, cframe, lookAt)
-	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
+function Net.GetRoot()
+	local character = player.Character
+	return character and character:FindFirstChild("HumanoidRootPart"), character
+end
 
-	local gap = Net.MinTeleportGap - (os.clock() - (Net.LastTeleportAt or 0))
-	if gap > 0 then
-		local deadline = os.clock() + gap
-		repeat RunService.Heartbeat:Wait() until os.clock() >= deadline
+function Net.GetHumanoid(character)
+	character = character or player.Character
+	return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+
+function Net.IsGrounded(root)
+	if not root or not root.Parent then return false end
+	groundParams.FilterDescendantsInstances = { player.Character }
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -6, 0), groundParams)
+	return hit ~= nil
+end
+
+function Net.IsStable(root, humanoid)
+	if not root or not root.Parent then return false end
+	if not humanoid or humanoid.Health <= 0 then return false end
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Ragdoll
+		or state == Enum.HumanoidStateType.Physics
+		or state == Enum.HumanoidStateType.FallingDown
+		or state == Enum.HumanoidStateType.GettingUp then
+		return false
 	end
-	if not root.Parent then return false end
+	if humanoid.PlatformStand then return false end
+	return true
+end
+
+function Net.WaitForStable(timeout)
+	local deadline = os.clock() + (timeout or 0.5)
+	local root, character = Net.GetRoot()
+	local humanoid = Net.GetHumanoid(character)
+	while os.clock() < deadline do
+		root, character = Net.GetRoot()
+		humanoid = Net.GetHumanoid(character)
+		if root and Net.IsStable(root, humanoid) and Net.IsGrounded(root) then return root, character end
+		RunService.Heartbeat:Wait()
+	end
+	root, character = Net.GetRoot()
+	humanoid = Net.GetHumanoid(character)
+	if root and Net.IsStable(root, humanoid) then return root, character end
+	return nil
+end
+
+-- Chunked teleport. Short hops stay instant, long hops are split with holds.
+function Net.Teleport(root, goal, lookAt, opts)
+	if not root or not root.Parent or typeof(goal) ~= "CFrame" then return false end
+	opts = opts or {}
+
+	if Net.TeleportBusy then
+		local waitDeadline = os.clock() + 1.5
+		while Net.TeleportBusy and os.clock() < waitDeadline do RunService.Heartbeat:Wait() end
+		if Net.TeleportBusy then return false end
+		if not root.Parent then return false end
+	end
+
+	local minGap = opts.MinGap or Net.MinTeleportGap
+	local gapLeft = minGap - (os.clock() - Net.LastTeleportAt)
+	if gapLeft > 0 then
+		local deadline = os.clock() + gapLeft
+		repeat RunService.Heartbeat:Wait() until os.clock() >= deadline
+		if not root.Parent then return false end
+	end
+
+	Net.TeleportBusy = true
 	Net.LastTeleportAt = os.clock()
 
 	local originCFrame = root.CFrame
 	local origin = originCFrame.Position
-	local target = cframe.Position
+	local target = goal.Position
 	local distance = (target - origin).Magnitude
 
 	local facing = lookAt or (origin + originCFrame.LookVector)
 	local flatFacing = Vector3.new(facing.X, target.Y, facing.Z)
-	local goal = (flatFacing - target).Magnitude > 0.1 and CFrame.lookAt(target, flatFacing) or CFrame.new(target)
+	local finalCFrame
+	if (flatFacing - target).Magnitude > 0.1 then
+		finalCFrame = CFrame.lookAt(target, flatFacing)
+	else
+		finalCFrame = CFrame.new(target) * (originCFrame - origin)
+	end
 
 	root.AssemblyAngularVelocity = Vector3.zero
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	local steps = math.clamp(math.ceil(distance / Net.StepsPerStud), Net.MinSteps, Net.MaxSteps)
-	for index = 1, steps do
-		if not root.Parent then return false end
-		root.CFrame = originCFrame:Lerp(goal, index / steps)
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-		RunService.Heartbeat:Wait()
+	local chunkStuds = opts.ChunkStuds or Net.ChunkStuds
+	local chunkGap = opts.ChunkGap or Net.ChunkGap
+	local useGaps = distance > Net.LongHopDistance and not opts.Fast
+	local chunks = math.clamp(math.ceil(distance / chunkStuds), 1, Net.MaxChunks)
+	local frames = Net.ChunkFrames
+
+	for index = 1, chunks do
+		if not root.Parent then
+			Net.TeleportBusy = false
+			return false
+		end
+		local fromAlpha = (index - 1) / chunks
+		local toAlpha = index / chunks
+		for frame = 1, frames do
+			if not root.Parent then
+				Net.TeleportBusy = false
+				return false
+			end
+			root.CFrame = originCFrame:Lerp(finalCFrame, fromAlpha + ((toAlpha - fromAlpha) * (frame / frames)))
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			RunService.Heartbeat:Wait()
+		end
+		if useGaps and index < chunks then
+			local deadline = os.clock() + chunkGap
+			repeat RunService.Heartbeat:Wait() until os.clock() >= deadline
+			if not root.Parent then
+				Net.TeleportBusy = false
+				return false
+			end
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
 	end
 
 	if root.Parent then
-		root.CFrame = goal
+		root.CFrame = finalCFrame
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
 	for _ = 1, Net.SettleFrames do
@@ -158,22 +316,23 @@ function Net.Teleport(root, cframe, lookAt)
 	end
 
 	Net.Stats.Teleports += 1
+	Net.TeleportBusy = false
 	return true
 end
 
-Net.CaptureHumanoid(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
-
-player.CharacterAdded:Connect(function(character)
+player.CharacterAdded:Connect(function()
 	Net.LastSpawnAt = os.clock()
 	Net.Queue = {}
+	Net.QueueHead = 1
+	Net.QueueTail = 0
 	Net.QueueCount = 0
+	Net.TeleportBusy = false
 	table.clear(Net.LastPartFire)
-	local humanoid = character:WaitForChild("Humanoid", 5)
-	if humanoid then
-		task.delay(0.2, function() Net.CaptureHumanoid(humanoid) end)
-	end
 end)
 
+--==================================================================
+-- Wait / Guard
+--==================================================================
 local Wait = {}
 local Guard = {}
 
@@ -205,10 +364,9 @@ function Wait.ForChild(parent, name, timeout)
 	end, timeout or 5)
 end
 
-function Wait.ForCharacter(instance, timeout)
-	local owner = instance or player
+function Wait.ForCharacter(timeout)
 	local found = Wait.For(function()
-		local character = owner.Character
+		local character = player.Character
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if character and root and root.Parent then return { Character = character, Root = root } end
 	end, timeout or 5)
@@ -226,51 +384,104 @@ function Guard.Run(state, key, body)
 	state[key] = true
 	local ok, err = pcall(body)
 	state[key] = false
-	if not ok then warn("[SVCLUTCHER HUB] " .. tostring(key) .. " failed: " .. tostring(err)) end
+	if not ok then warn("[SVCLUTCHER] " .. tostring(key) .. ": " .. tostring(err)) end
 	return ok, err
 end
 
-local UNDER_MAP_PLATFORM_Y = -35
-local UNDER_MAP_PLATFORM_THICKNESS = 0.2
-local UNDER_MAP_SAFE_OFFSET = 4
-local UNDER_MAP_PLATFORM_SIZE = Vector3.new(12000, UNDER_MAP_PLATFORM_THICKNESS, 12000)
-local UnderMapSafetyPlatform = nil
+--==================================================================
+-- Pickup lock: one manager, no races
+--==================================================================
+local Pickup = { Until = 0 }
 
-local function isUnderMapSafetyPlatform(object)
-	return object:IsA("BasePart") and object.Name == "Part" and object.Transparency >= 1 and object.Anchored
-		and math.abs(object.Position.Y - UNDER_MAP_PLATFORM_Y) <= 1
-		and object.Size.X >= UNDER_MAP_PLATFORM_SIZE.X * 0.9
-		and object.Size.Z >= UNDER_MAP_PLATFORM_SIZE.Z * 0.9
+function Pickup.Schedule()
+	local target = Pickup.Until
+	task.delay(math.max(0.03, target - os.clock()), function()
+		if Pickup.Until > target + 0.01 then
+			Pickup.Schedule()
+		else
+			pcall(function() ProximityPromptService.Enabled = true end)
+		end
+	end)
 end
 
-local function clearUnderMapSafetyPlatform()
-	if UnderMapSafetyPlatform and UnderMapSafetyPlatform.Parent then
-		UnderMapSafetyPlatform.CanCollide = false
-		UnderMapSafetyPlatform.CanTouch = false
-		UnderMapSafetyPlatform.CanQuery = false
+function Pickup.Block(seconds)
+	local untilTime = os.clock() + math.max(0, tonumber(seconds) or 0)
+	if untilTime > Pickup.Until then Pickup.Until = untilTime end
+	pcall(function() ProximityPromptService.Enabled = false end)
+	Pickup.Schedule()
+end
+
+function Pickup.IsBlocked() return os.clock() < Pickup.Until end
+function Pickup.Remaining() return math.max(0, Pickup.Until - os.clock()) end
+
+function Pickup.Press(waitForUnlock)
+	if Pickup.IsBlocked() then
+		if not waitForUnlock then return false end
+		local deadline = os.clock() + math.min(Pickup.Remaining() + 0.25, 12)
+		while Pickup.IsBlocked() and os.clock() < deadline do
+			task.wait(0.03)
+		end
+		if Pickup.IsBlocked() then return false end
+	end
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+		task.wait(0.045)
+		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+	end)
+	return true
+end
+
+ContextActionService:BindActionAtPriority("BlockFAfterTeleport", function(_, inputState)
+	if inputState == Enum.UserInputState.Begin and Pickup.IsBlocked() then
+		Notify.Show("Cooldown", "Wait " .. string.format("%.1f", Pickup.Remaining()) .. "s before pressing F again.", "Warning", nil, 1.4, true)
+		return Enum.ContextActionResult.Sink
+	end
+	return Enum.ContextActionResult.Pass
+end, false, 3000, Enum.KeyCode.F)
+
+--==================================================================
+-- Under-map platform
+--==================================================================
+local UNDER_MAP_Y = -35
+local UNDER_MAP_OFFSET = 4
+local UNDER_MAP_SIZE = Vector3.new(12000, 0.2, 12000)
+local UnderMapPlatform = nil
+
+local function isUnderMapPlatform(object)
+	return object:IsA("BasePart") and object.Name == "Part" and object.Transparency >= 1 and object.Anchored
+		and math.abs(object.Position.Y - UNDER_MAP_Y) <= 1
+		and object.Size.X >= UNDER_MAP_SIZE.X * 0.9
+		and object.Size.Z >= UNDER_MAP_SIZE.Z * 0.9
+end
+
+local function clearUnderMapPlatform()
+	if UnderMapPlatform and UnderMapPlatform.Parent then
+		UnderMapPlatform.CanCollide = false
+		UnderMapPlatform.CanTouch = false
+		UnderMapPlatform.CanQuery = false
 	end
 	for _, object in ipairs(workspace:GetChildren()) do
-		if isUnderMapSafetyPlatform(object) then
+		if isUnderMapPlatform(object) then
 			object.CanCollide = false
 			object.CanTouch = false
 			object.CanQuery = false
 		end
 	end
-	UnderMapSafetyPlatform = nil
+	UnderMapPlatform = nil
 end
 
-local function ensureUnderMapSafetyPlatform()
-	if UnderMapSafetyPlatform and UnderMapSafetyPlatform.Parent then return UnderMapSafetyPlatform end
+local function ensureUnderMapPlatform()
+	if UnderMapPlatform and UnderMapPlatform.Parent then return UnderMapPlatform end
 	for _, object in ipairs(workspace:GetChildren()) do
-		if isUnderMapSafetyPlatform(object) then
-			UnderMapSafetyPlatform = object
+		if isUnderMapPlatform(object) then
+			UnderMapPlatform = object
 			return object
 		end
 	end
 	local platform = Instance.new("Part")
 	platform.Name = "Part"
-	platform.Size = UNDER_MAP_PLATFORM_SIZE
-	platform.Position = Vector3.new(0, UNDER_MAP_PLATFORM_Y, 0)
+	platform.Size = UNDER_MAP_SIZE
+	platform.Position = Vector3.new(0, UNDER_MAP_Y, 0)
 	platform.Anchored = true
 	platform.CanCollide = false
 	platform.CanTouch = false
@@ -278,21 +489,21 @@ local function ensureUnderMapSafetyPlatform()
 	platform.Transparency = 1
 	platform.Material = Enum.Material.SmoothPlastic
 	platform.Parent = workspace
-	UnderMapSafetyPlatform = platform
+	UnderMapPlatform = platform
 	return platform
 end
 
 local sharedEnvironment = nil
 do
-	local success, environment = pcall(function() return type(getgenv) == "function" and getgenv() or nil end)
-	if success and type(environment) == "table" then
+	local ok, environment = pcall(function() return type(getgenv) == "function" and getgenv() or nil end)
+	if ok and type(environment) == "table" then
 		sharedEnvironment = environment
 		if type(sharedEnvironment.SVCLUTCHER_HUBCleanup) == "function" then pcall(sharedEnvironment.SVCLUTCHER_HUBCleanup) end
 		sharedEnvironment.SVCLUTCHER_HUBCleanup = nil
 	end
 end
 
-clearUnderMapSafetyPlatform()
+clearUnderMapPlatform()
 
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 
@@ -315,19 +526,21 @@ function Notify.Show(title, message, kind, icon, duration, important)
 			WindUI:Notification(payload)
 		end
 	end)
-	if not ok then pcall(function() warn("[SVCLUTCHER HUB] " .. payload.Title .. ": " .. payload.Content) end) end
+	if not ok then pcall(function() warn("[SVCLUTCHER] " .. payload.Title .. ": " .. payload.Content) end) end
 end
 
 local createNotification = Notify.Show
 
+--==================================================================
+-- State
+--==================================================================
 local UI = {
-	SkipNextBusLandingLockUntil = 0, BusLandingWasInBus = false, AutoEarlyBusJumpEnabled = false,
-	AutoEarlyBusJumpThread = nil, AutoEarlyBusJumpFiredInBus = false, InfiniteJumpEnabled = false,
-	InfiniteJumpConnection = nil, LastAutoEarlyBusJumpAt = 0, LastJumpBusSeenAt = 0,
-	JumpBusSearchActive = false, InstantLandEnabled = false, SpeedBoostEnabled = false,
-	HideUsernameEnabled = false, ToggleRefs = {}, InputRefs = {}
+	AutoEarlyBusJumpEnabled = false, AutoEarlyBusJumpThread = nil, AutoEarlyBusJumpFiredInBus = false,
+	InfiniteJumpEnabled = false, InfiniteJumpConnection = nil,
+	LastAutoEarlyBusJumpAt = 0, LastJumpBusSeenAt = 0, JumpBusSearchActive = false,
+	InstantLandEnabled = false, SpeedBoostEnabled = false, HideUsernameEnabled = false,
+	ToggleRefs = {}, InputRefs = {},
 }
-
 local gui = nil
 local HubGuiObjects = {}
 
@@ -375,7 +588,7 @@ Main.KeypadSearchRadius = 170
 Teleport.DefaultMaxStrikes = 4
 Teleport.DefaultCooldown = 5.0
 Teleport.DefaultDebounce = 0.5
-Teleport.DefaultPostFLock = 0.2
+Teleport.DefaultPostFLock = 0.25
 Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
 Teleport.Cooldown = Teleport.DefaultCooldown
 Teleport.Debounce = Teleport.DefaultDebounce
@@ -383,11 +596,7 @@ Teleport.PostFLock = Teleport.DefaultPostFLock
 Teleport.Strikes = 0
 Teleport.LockedUntil = 0
 Teleport.LastClickAt = 0
-Teleport.BlockFUntil = 0
-Teleport.BusTopRidePlatform = nil
-Teleport.BusTopRideConnection = nil
-Teleport.BusTopRideLastCFrame = nil
-Teleport.StabilityWait = 2.5
+Teleport.StabilityWait = 2.0
 Teleport.LastJumpAt = 0
 Teleport.LastRagdolledAt = 0
 Teleport.LastBusLandingAt = 0
@@ -397,103 +606,79 @@ Teleport.LastStabilityCheckAt = 0
 Teleport.AutoOptimizeCooldownApplying = false
 
 Items.SearchRootName = "Items"
-Items.SearchText = ""
 Items.TeleportDebounce = Teleport.Debounce
-Items.EarlyAutoCollectEnabled = false
-Items.EarlyAutoCollectThread = nil
-Items.EarlyAutoCollectToggle = nil
 Items.AutoCollectEnabled = false
 Items.AutoCollectThread = nil
 Items.AutoCollectToggle = nil
-Items.EarlyAutoCollectAutoStarted = false
+Items.EarlyAutoCollectEnabled = false
+Items.EarlyAutoCollectThread = nil
+Items.EarlyAutoCollectToggle = nil
 Items.EarlyAutoCollectNotInLobby = false
 Items.EarlyAutoCollectPauseUntil = 0
-Items.EarlyAutoCollectRestoreAutoPickup = false
-Items.EarlyAutoCollectRestoreAutoPermanent = false
-Items.PriorityCollectRestoreAutoPermanent = { Auto = false, Early = false }
-Items.EarlyBusPriorityTeleportBusy = false
-Items.EarlyBusPriorityTeleportToken = 0
-Items.LastEarlyBusPriorityTeleportAt = 0
+Items.FullPriorityCollectUnlocked = true
+Items.MovementPaused = false
 Items.AutoPickupEnabled = false
 Items.AutoPickupToggle = nil
 Items.AutoPickupPart = nil
 Items.AutoPickupFollowConnection = nil
-Items.AutoPickupTouchedConnection = nil
+Items.AutoPickupTouchConnection = nil
 Items.AutoPickupTouchEndedConnection = nil
-Items.AutoPickupThread = nil
 Items.AutoPickupTouching = {}
-Items.AutoPickupScanInterval = 0.25
-Items.AutoPickupFollowInterval = 0.05
-Items.LastAutoPickupFollowAt = 0
+Items.Burst = { Until = 0, Object = nil, Part = nil, Name = nil }
 Items.Crates = {}
 Items.KnownCrates = {}
-Items.CrateButtonLabel = nil
-Items.CrateWatcherConnections = {}
-Items.CrateWatcherRoot = nil
-Items.CrateWatcherStarting = false
-Items.CrateCollectPart = nil
-Items.CollectCratesBusy = false
-Items.CollectCratesSlapInterval = 0.09
-Items.CrateCollectSlaps = 8
-Items.FastCollectCratesEnabled = false
-Items.FastCollectCratesThread = nil
-Items.FastCollectCratesInterval = 0.1
-Items.FastCollectCratesLastScan = 0
-Items.FastCollectCratesScanInterval = 1.5
-Items.FastCollectCratesBox = nil
-Items.FastCollectCratesBoxSize = Vector3.new(20, 20, 20)
-Items.FastCollectCratesLastNearbyScan = 0
-Items.FastCollectCratesNearbyScanInterval = 0.35
-Items.FastCollectCratesNearbyCache = {}
 Items.CratePartCache = {}
 Items.CrateFireCache = {}
-Items.CrateFireCacheInterval = 0.35
 Items.CrateUsedCache = {}
-Items.CrateUsedCacheInterval = 0.08
+Items.CrateFireCacheInterval = 0.4
+Items.CrateUsedCacheInterval = 0.1
+Items.CrateWatcherConnections = {}
+Items.CrateWatcherRoot = nil
+Items.CrateCollectPart = nil
+Items.CollectCratesBusy = false
+Items.CollectCratesSlapInterval = 0.1
+Items.FastCollectCratesEnabled = false
+Items.FastCollectCratesInterval = 0.12
+Items.FastCollectCratesBox = nil
+Items.FastCollectCratesBoxSize = Vector3.new(20, 20, 20)
 Items.CrateAuraEnabled = false
-Items.CrateAuraThread = nil
-Items.CrateAuraInterval = 0.07
+Items.CrateAuraInterval = 0.09
 Items.LastCrateNotificationAt = 0
-Items.CrateNotificationCooldown = 3
-Items.AutoCollectCratesLastStart = 0
-Items.AutoCollectCratesStartCooldown = 1
 Items.AutoBombBusEnabled = false
 Items.AutoGotoCrateEnabled = false
 Items.GetAllItemsEnabled = false
 Items.CollectCratesMaxRuntime = 180
-Items.MovementPaused = false
-Items.LastCrateActivateAt = 0
 
--- Speed: velocity injection. WalkSpeed is never touched.
-local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil, LastApplied = 0 }
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil }
+local SpeedBoostAmount = 0
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
-	if os.clock() - (Net.LastTeleportAt or 0) < 0.12 then return end
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not root or humanoid.Health <= 0 or not root.Parent then return end
+	if Net.TeleportBusy then return end
+	if os.clock() - Net.LastTeleportAt < 0.15 then return end
+	local root, character = Net.GetRoot()
+	local humanoid = Net.GetHumanoid(character)
+	if not root or not humanoid or humanoid.Health <= 0 or not root.Parent then return end
 	if Items.MovementPaused or humanoid.PlatformStand then return end
 	local state = humanoid:GetState()
-	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.FallingDown then return end
+	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics
+		or state == Enum.HumanoidStateType.FallingDown then return end
 	local direction = humanoid.MoveDirection
 	if direction.Magnitude <= 0.01 then return end
 	direction = Vector3.new(direction.X, 0, direction.Z).Unit
+	local targetSpeed = math.min(Speed.Value + SpeedBoostAmount, Net.MaxSpeed)
+	local target = direction * targetSpeed
 	local velocity = root.AssemblyLinearVelocity
-	local target = direction * Speed.Value
-	local blend = math.clamp((dt or 0.016) * 14, 0, 1)
+	local blend = math.clamp((dt or 0.016) * 12, 0, 1)
 	root.AssemblyLinearVelocity = Vector3.new(
 		velocity.X + (target.X - velocity.X) * blend,
 		velocity.Y,
 		velocity.Z + (target.Z - velocity.Z) * blend
 	)
-	Speed.LastApplied = os.clock()
 end
 
 function Speed.Release()
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local root = Net.GetRoot()
 	if not root then return end
 	local velocity = root.AssemblyLinearVelocity
 	root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
@@ -503,9 +688,7 @@ function Speed.SetEnabled(state, silent)
 	Speed.Enabled = state == true
 	if Speed.Enabled then
 		if not Speed.Connection then Speed.Connection = RunService.RenderStepped:Connect(Speed.Apply) end
-		if not silent then
-			createNotification("Walk Speed", "Speed enabled at " .. tostring(Speed.Value) .. " (WalkSpeed stays 16).", "Success")
-		end
+		if not silent then createNotification("Walk Speed", "Speed on at " .. tostring(Speed.Value) .. " (WalkSpeed stays 16).", "Success") end
 	else
 		if Speed.Connection then
 			Speed.Connection:Disconnect()
@@ -539,10 +722,10 @@ Teleport.Locations = {
 	{ Name = "Towers", Position = Vector3.new(-31, 93, 428) },
 	{ Name = "Tunnels", Position = Vector3.new(-561, -35, -234) },
 	{ Name = "Volcano", Position = Vector3.new(-304, -26, 379) },
-	{ Name = "Watch Tower", Position = Vector3.new(78, 124, 101) }
+	{ Name = "Watch Tower", Position = Vector3.new(78, 124, 101) },
 }
 
-function Utility.NormalizeName(text) return string.lower(tostring(text):gsub("’", "'")) end
+function Utility.NormalizeName(text) return string.lower(tostring(text):gsub("\226\128\153", "'")) end
 
 function Utility.GetObjectCFrame(object)
 	if object:IsA("BasePart") then return object.CFrame end
@@ -555,6 +738,9 @@ function Utility.GetObjectCFrame(object)
 	return part and part.CFrame or nil
 end
 
+--==================================================================
+-- Main: barn code
+--==================================================================
 function Main.IsCodeRelevantName(text)
 	local lower = string.lower(tostring(text))
 	for _, word in ipairs(Main.CodeKeywords) do
@@ -564,8 +750,7 @@ function Main.IsCodeRelevantName(text)
 end
 
 function Main.GetPuzzleSearchRoots()
-	local roots = {}
-	local seen = {}
+	local roots, seen = {}, {}
 	local function addRoot(object)
 		if object and not seen[object] then
 			seen[object] = true
@@ -578,8 +763,8 @@ function Main.GetPuzzleSearchRoots()
 			if Main.IsCodeRelevantName(object.Name) then addRoot(object) end
 		end
 	end
-	local success, parts = pcall(function() return workspace:GetPartBoundsInRadius(Main.CodeSearchOrigin, Main.CodeSearchRadius) end)
-	if success and parts then
+	local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(Main.CodeSearchOrigin, Main.CodeSearchRadius) end)
+	if ok and parts then
 		for _, part in ipairs(parts) do
 			local object = part
 			local chosen = nil
@@ -598,19 +783,17 @@ end
 
 function Main.GetCodePieceFromAssetName(name)
 	local text = tostring(name)
-	local exactNumber = string.match(text, "^%s*(%d+)%s*$")
-	if exactNumber and #exactNumber <= 4 then return exactNumber end
+	local exact = string.match(text, "^%s*(%d+)%s*$")
+	if exact and #exact <= 4 then return exact end
 	return string.match(text, "^%s*[Nn]umber%s*(%d)%s*$") or string.match(text, "^%s*[Dd]igit%s*(%d)%s*$")
 end
 
 function Main.GetPuzzleCode()
-	local found = {}
-	local ids = {}
+	local found, ids = {}, {}
 	local function isRelevant(object)
 		local full = string.lower(object:GetFullName())
-		local name = string.lower(object.Name)
 		for _, word in ipairs(Main.CodeKeywords) do
-			if string.find(full, word) or string.find(name, word) then return true end
+			if string.find(full, word) then return true end
 		end
 		return false
 	end
@@ -633,8 +816,8 @@ function Main.GetPuzzleCode()
 	end
 	local code = ""
 	for _, id in ipairs(ids) do
-		local success, info = pcall(function() return MarketplaceService:GetProductInfo(id) end)
-		if success and info and info.Name then
+		local ok, info = pcall(function() return MarketplaceService:GetProductInfo(id) end)
+		if ok and info and info.Name then
 			local piece = Main.GetCodePieceFromAssetName(info.Name)
 			if piece then code = code .. piece end
 		end
@@ -668,9 +851,8 @@ end
 
 function Main.IsBarnSubmitButton(object, text)
 	text = string.lower(tostring(text or object.Name or ""))
-	if string.find(text, "green", 1, true) or string.find(text, "enter", 1, true) or string.find(text, "submit", 1, true)
-		or string.find(text, "confirm", 1, true) or string.find(text, "accept", 1, true) or string.find(text, "check", 1, true) then
-		return true
+	for _, word in ipairs({ "green", "enter", "submit", "confirm", "accept", "check" }) do
+		if string.find(text, word, 1, true) then return true end
 	end
 	if object:IsA("BasePart") then
 		local color = object.Color
@@ -680,8 +862,7 @@ function Main.IsBarnSubmitButton(object, text)
 end
 
 function Main.GetBarnKeypadSearchObjects()
-	local objects = {}
-	local seen = {}
+	local objects, seen = {}, {}
 	local function add(object)
 		if object and object.Parent and not seen[object] then
 			seen[object] = true
@@ -705,8 +886,7 @@ function Main.GetBarnKeypadSearchObjects()
 end
 
 function Main.FindBarnKeypadButton(target, isSubmit)
-	local bestObject = nil
-	local bestScore = -1
+	local bestObject, bestScore = nil, -1
 	for _, object in ipairs(Main.GetBarnKeypadSearchObjects()) do
 		local text = Main.GetBarnKeypadButtonText(object)
 		local full = string.lower(object:GetFullName())
@@ -763,8 +943,7 @@ function Main.ActivateBarnKeypadButton(button)
 			clicked = true
 		end)
 	elseif button:IsA("BasePart") and type(firetouchinterest) == "function" then
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local root = Net.GetRoot()
 		if root then
 			pcall(function()
 				firetouchinterest(root, button, 0)
@@ -782,8 +961,7 @@ function Main.EnterBarnKeypadCode(code)
 	if code == "" then return false end
 	local pressed = 0
 	for digit in string.gmatch(code, "%d") do
-		local button = Main.FindBarnKeypadButton(digit, false)
-		if not Main.ActivateBarnKeypadButton(button) then return false end
+		if not Main.ActivateBarnKeypadButton(Main.FindBarnKeypadButton(digit, false)) then return false end
 		pressed += 1
 		task.wait(0.09)
 	end
@@ -814,65 +992,79 @@ function Main.GetTimerCandidateScore(object, number)
 	return score
 end
 
+Main.TimerScanInterval = 0.35
+
 function Main.FindSlapRoyaleTimer()
 	local now = os.clock()
-	local cachedObject = Main.TimerCachedObject
-	if cachedObject and cachedObject.Parent
-		and (cachedObject:IsA("TextLabel") or cachedObject:IsA("TextButton") or cachedObject:IsA("TextBox")) then
-		local number = Main.GetCountdownNumber(cachedObject.Text)
+	local cached = Main.TimerCachedObject
+	if cached and cached.Parent
+		and (cached:IsA("TextLabel") or cached:IsA("TextButton") or cached:IsA("TextBox")) then
+		local number = Main.GetCountdownNumber(cached.Text)
 		if number then
 			Main.TimerLastScanAt = now
 			Main.TimerCachedNumber = number
-			return number, cachedObject
+			return number, cached
 		end
 	end
-	if Main.TimerLastScanAt and now - Main.TimerLastScanAt < (Main.TimerScanInterval or 0.4) then
+	if Main.TimerLastScanAt and now - Main.TimerLastScanAt < Main.TimerScanInterval then
 		return Main.TimerCachedNumber, Main.TimerCachedObject
 	end
 	Main.TimerLastScanAt = now
+
 	local bestObject, bestNumber, bestScore = nil, nil, -1
 	local playerGui = player:FindFirstChild("PlayerGui")
 	if not playerGui then return nil, nil end
-	for _, object in ipairs(playerGui:GetDescendants()) do
-		if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
-			local number = Main.GetCountdownNumber(object.Text)
-			local score = Main.GetTimerCandidateScore(object, number)
-			if score > bestScore then
-				bestObject = object
-				bestNumber = number
-				bestScore = score
-			end
+
+	-- narrow pass first
+	local containers = {}
+	for _, descendant in ipairs(playerGui:GetDescendants()) do
+		local name = string.lower(descendant.Name)
+		if (descendant:IsA("Frame") or descendant:IsA("ScreenGui"))
+			and (string.find(name, "timer", 1, true) or string.find(name, "count", 1, true)
+				or string.find(name, "round", 1, true) or string.find(name, "bus", 1, true)) then
+			table.insert(containers, descendant)
 		end
 	end
+	local function consider(object)
+		if not (object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox")) then return end
+		local number = Main.GetCountdownNumber(object.Text)
+		local score = Main.GetTimerCandidateScore(object, number)
+		if score > bestScore then
+			bestObject = object
+			bestNumber = number
+			bestScore = score
+		end
+	end
+	if #containers > 0 then
+		for _, container in ipairs(containers) do
+			for _, object in ipairs(container:GetDescendants()) do consider(object) end
+		end
+	end
+	if bestScore < 20 then
+		for _, object in ipairs(playerGui:GetDescendants()) do consider(object) end
+	end
+
 	Main.TimerCachedObject = bestObject
 	Main.TimerCachedNumber = bestNumber
 	return bestNumber, bestObject
 end
 
+--==================================================================
+-- Teleport gates
+--==================================================================
 function Teleport.GetCooldownLeft() return math.max(0, math.ceil(Teleport.LockedUntil - os.clock())) end
 function Teleport.IsLocked() return os.clock() < Teleport.LockedUntil end
 
 function Teleport.ResetStrikesIfReady()
-	local lastClickAt = tonumber(Teleport.LastClickAt) or 0
-	local cooldown = tonumber(Teleport.Cooldown) or 0
-	if lastClickAt == 0 or os.clock() - lastClickAt >= cooldown then
+	if Teleport.LastClickAt == 0 or os.clock() - Teleport.LastClickAt >= Teleport.Cooldown then
 		Teleport.Strikes = 0
 		Teleport.LockedUntil = 0
 	end
 end
 
-function Teleport.ShowWarning(secondsText)
-	Notify.Show("Cooldown", "Wait " .. secondsText .. " before teleporting again.", "Warning", nil, 2.2, true)
-end
-
-function Teleport.ShowStabilityWarning(reason, secondsLeft)
-	Notify.Show("Teleport", reason .. " Wait " .. tostring(math.max(1, math.ceil(secondsLeft))) .. " seconds.", "Warning", nil, 2.2, true)
-end
-
 function Teleport.IsLocalRagdolled(character, humanoid)
 	if not character or not humanoid then return false end
-	local ragdollStatuses = { "Ragdoll", "Ragdolled", "IsRagdolled", "Knocked", "KnockedDown", "Downed" }
-	for _, statusName in ipairs(ragdollStatuses) do
+	for _, statusName in ipairs({ "Ragdoll", "Ragdolled", "IsRagdolled", "Knocked", "KnockedDown", "Downed" }) do
 		if character:GetAttribute(statusName) == true or humanoid:GetAttribute(statusName) == true then return true end
 		local statusObject = character:FindFirstChild(statusName, true) or humanoid:FindFirstChild(statusName, true)
 		if statusObject then
@@ -889,9 +1081,8 @@ function Teleport.IsLocalRagdolled(character, humanoid)
 end
 
 function Teleport.UpdateLocalStability()
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local root, character = Net.GetRoot()
+	local humanoid = Net.GetHumanoid(character)
 	local now = os.clock()
 	if not humanoid or not root or humanoid.Health <= 0 then
 		Teleport.LastRagdolledAt = now
@@ -919,22 +1110,24 @@ function Teleport.StopStabilityWatcher()
 	end
 end
 
+Teleport.StartStabilityWatcher()
+
 function Teleport.CanPassStabilityGate()
 	local now = os.clock()
-	local waitTime = Teleport.StabilityWait or 2.5
-	local jumpLeft = waitTime - (now - (Teleport.LastJumpAt or 0))
+	local waitTime = Teleport.StabilityWait
+	local jumpLeft = waitTime - (now - Teleport.LastJumpAt)
 	if jumpLeft > 0 then
-		Teleport.ShowStabilityWarning("Wait after jumping before teleporting dummy.", jumpLeft)
+		Notify.Show("Teleport", "Wait after jumping. " .. tostring(math.ceil(jumpLeft)) .. "s.", "Warning", nil, 1.6, true)
 		return false
 	end
 	local ragdollLeft = waitTime - (now - (Teleport.LastRagdolledAt or now))
 	if ragdollLeft > 0 then
-		Teleport.ShowStabilityWarning("Recover from ragdoll before teleporting dummy.", ragdollLeft)
+		Notify.Show("Teleport", "Recovering from ragdoll. " .. tostring(math.ceil(ragdollLeft)) .. "s.", "Warning", nil, 1.6, true)
 		return false
 	end
-	local busLandingLeft = waitTime - (now - (Teleport.LastBusLandingAt or 0))
-	if busLandingLeft > 0 then
-		Teleport.ShowStabilityWarning("Wait after landing from the bus dummy.", busLandingLeft)
+	local busLeft = waitTime - (now - (Teleport.LastBusLandingAt or 0))
+	if busLeft > 0 then
+		Notify.Show("Teleport", "Wait after bus landing. " .. tostring(math.ceil(busLeft)) .. "s.", "Warning", nil, 1.6, true)
 		return false
 	end
 	return true
@@ -944,30 +1137,28 @@ function Teleport.GetWaitBeforeTeleport(debounceOverride)
 	local now = os.clock()
 	if Teleport.IsLocked() then return math.max(0, Teleport.LockedUntil - now) end
 	local debounce = tonumber(debounceOverride or Teleport.Debounce) or 0
-	local lastClickAt = tonumber(Teleport.LastClickAt) or 0
-	if lastClickAt ~= 0 then return math.max(0, debounce - (now - lastClickAt)) end
+	if Teleport.LastClickAt ~= 0 then return math.max(0, debounce - (now - Teleport.LastClickAt)) end
 	return 0
 end
 
 function Teleport.CanTeleport(debounceOverride, ignoreStability, silent)
 	if not ignoreStability and not Teleport.CanPassStabilityGate() then return false end
 	if Teleport.IsLocked() then
-		if not silent then Teleport.ShowWarning(tostring(Teleport.GetCooldownLeft())) end
+		if not silent then Notify.Show("Cooldown", "Wait " .. tostring(Teleport.GetCooldownLeft()) .. "s.", "Warning", nil, 2.2, true) end
 		return false
 	end
 	local now = os.clock()
 	local debounce = tonumber(debounceOverride or Teleport.Debounce) or 0
-	local lastClickAt = tonumber(Teleport.LastClickAt) or 0
-	local debounceLeft = debounce - (now - lastClickAt)
-	if lastClickAt ~= 0 and debounceLeft > 0 then
-		if not silent then Teleport.ShowWarning(tostring(math.max(1, math.ceil(debounceLeft)))) end
-		return false
+	if Teleport.LastClickAt ~= 0 then
+		local left = debounce - (now - Teleport.LastClickAt)
+		if left > 0 then
+			if not silent then Notify.Show("Cooldown", "Wait " .. tostring(math.max(1, math.ceil(left))) .. "s.", "Warning", nil, 2.2, true) end
+			return false
+		end
 	end
 	Teleport.ResetStrikesIfReady()
 	return true
 end
-
-Teleport.StartStabilityWatcher()
 
 function Teleport.AddStrike()
 	Teleport.LastClickAt = os.clock()
@@ -988,114 +1179,19 @@ function Teleport.AddFixedStrike(maxStrikes, cooldown)
 end
 
 function Teleport.StartFBlock(duration)
-	local fLockDuration = Teleport.GetCustomFLockDuration and Teleport.GetCustomFLockDuration(duration) or (duration or Teleport.PostFLock)
-	Teleport.BlockFUntil = math.max(Teleport.BlockFUntil or 0, os.clock() + fLockDuration)
-	Teleport.RefreshPickupLock()
-end
-
-function Teleport.StartBusLandingFBlock(duration)
-	local now = os.clock()
-	local fLockDuration = Teleport.GetCustomFLockDuration and Teleport.GetCustomFLockDuration(duration or 10) or (duration or 10)
-	local unlockAt = now + fLockDuration
-	Teleport.BlockFUntil = math.max(Teleport.BlockFUntil or 0, unlockAt)
-	Items.BusLandingFBlockActive = true
-	Teleport.RefreshPickupLock()
-	task.delay(math.max(0.05, unlockAt - os.clock()), function()
-		if Teleport.BlockFUntil <= unlockAt + 0.02 then Items.BusLandingFBlockActive = false end
-	end)
+	Pickup.Block(duration or Teleport.PostFLock)
 end
 
 function Teleport.StartBusLandingLock(duration)
-	local now = os.clock()
-	local lockDuration = duration or Teleport.StabilityWait or 2.5
-	local fLockDuration = Teleport.GetCustomFLockDuration and Teleport.GetCustomFLockDuration(lockDuration) or lockDuration
-	local lockUntil = now + lockDuration
-	local unlockAt = now + fLockDuration
-	Teleport.LastBusLandingAt = now
-	Teleport.LockedUntil = math.max(Teleport.LockedUntil, lockUntil)
-	Teleport.BlockFUntil = math.max(Teleport.BlockFUntil, unlockAt)
-	Items.BusLandingFBlockActive = true
-	Teleport.RefreshPickupLock()
-	task.delay(math.max(0.05, unlockAt - os.clock()), function()
-		if Teleport.BlockFUntil <= unlockAt + 0.02 then Items.BusLandingFBlockActive = false end
-	end)
+	local lockDuration = duration or Teleport.StabilityWait
+	Teleport.LastBusLandingAt = os.clock()
+	Teleport.LockedUntil = math.max(Teleport.LockedUntil, os.clock() + lockDuration)
+	Pickup.Block(lockDuration)
 end
 
-function Teleport.RefreshPickupLock()
-	local unlockAt = Teleport.BlockFUntil
-	pcall(function() game:GetService("ProximityPromptService").Enabled = false end)
-	task.delay(math.max(0.05, unlockAt - os.clock()), function()
-		if Teleport.BlockFUntil <= unlockAt + 0.02 then
-			pcall(function() game:GetService("ProximityPromptService").Enabled = true end)
-		end
-	end)
-end
-
-function Teleport.ShowFBlockedWarning()
-	local secondsLeft = math.max(0.1, Teleport.BlockFUntil - os.clock())
-	Notify.Show("Cooldown", "Wait " .. string.format("%.1f", secondsLeft) .. " seconds before pressing F again.", "Warning", nil, 1.4, true)
-end
-
-function Teleport.MoveRoot(root, targetCFrame, lookAtPosition)
-	if not root or not root.Parent or typeof(targetCFrame) ~= "CFrame" then return false end
-	return Net.Teleport(root, targetCFrame, lookAtPosition)
-end
-
-function Teleport.StabilizeItemView(root, itemPart)
-	if not root or not root.Parent or not itemPart or not itemPart.Parent then return end
-	local camera = workspace.CurrentCamera
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-	if camera then
-		local focus = itemPart.Position + Vector3.new(0, 0.8, 0)
-		local ignore = { character }
-		table.insert(ignore, itemPart)
-		if itemPart.Parent then table.insert(ignore, itemPart.Parent) end
-		local rayParams = RaycastParams.new()
-		rayParams.FilterDescendantsInstances = ignore
-		pcall(function() rayParams.FilterType = Enum.RaycastFilterType.Exclude end)
-		local overlapParams = OverlapParams.new()
-		overlapParams.FilterDescendantsInstances = ignore
-		pcall(function() overlapParams.FilterType = Enum.RaycastFilterType.Exclude end)
-		local function isBlockingCameraPart(part)
-			if not part or not part:IsA("BasePart") then return false end
-			if character and part:IsDescendantOf(character) then return false end
-			return part.CanCollide and part.Transparency < 0.95
-		end
-		local function isCameraSpotClear(position)
-			local parts = workspace:GetPartBoundsInBox(CFrame.new(position), Vector3.new(1.6, 1.6, 1.6), overlapParams)
-			for _, part in ipairs(parts) do
-				if isBlockingCameraPart(part) then return false end
-			end
-			local headPosition = root.Position + Vector3.new(0, 2.5, 0)
-			local overheadHit = workspace:Raycast(headPosition, position - headPosition, rayParams)
-			if overheadHit and isBlockingCameraPart(overheadHit.Instance) then return false end
-			local viewHit = workspace:Raycast(position, focus - position, rayParams)
-			if viewHit and isBlockingCameraPart(viewHit.Instance) and (viewHit.Position - focus).Magnitude > 2.5 then return false end
-			return true
-		end
-		local cameraPositions = {
-			root.Position + Vector3.new(0, 13, 0),
-			root.Position + root.CFrame.LookVector * 2 + Vector3.new(0, 10, 0),
-			root.Position - root.CFrame.LookVector * 10 + Vector3.new(0, 4, 0),
-			root.Position + root.CFrame.RightVector * 8 + Vector3.new(0, 5, 0),
-			root.Position - root.CFrame.RightVector * 8 + Vector3.new(0, 5, 0),
-		}
-		local cameraPosition = cameraPositions[3]
-		for _, position in ipairs(cameraPositions) do
-			if isCameraSpotClear(position) then
-				cameraPosition = position
-				break
-			end
-		end
-		if humanoid then camera.CameraSubject = humanoid end
-		camera.CameraType = Enum.CameraType.Custom
-		camera.CFrame = CFrame.lookAt(cameraPosition, focus)
-	end
-end
-
+--==================================================================
+-- Teleport geometry
+--==================================================================
 function Teleport.GetGroundCFrame(position, excludeInstances, stayClose)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
@@ -1103,8 +1199,8 @@ function Teleport.GetGroundCFrame(position, excludeInstances, stayClose)
 	local overlapParams = OverlapParams.new()
 	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
 	overlapParams.FilterDescendantsInstances = excludeInstances or {}
-	local function hasRoom(candidatePosition)
-		local touching = workspace:GetPartBoundsInBox(CFrame.new(candidatePosition + Vector3.new(0, 2, 0)), Vector3.new(4, 5, 4), overlapParams)
+	local function hasRoom(candidate)
+		local touching = workspace:GetPartBoundsInBox(CFrame.new(candidate + Vector3.new(0, 2, 0)), Vector3.new(4, 5, 4), overlapParams)
 		for _, part in ipairs(touching) do
 			if part.CanCollide and part.Transparency < 0.95 then return false end
 		end
@@ -1112,15 +1208,15 @@ function Teleport.GetGroundCFrame(position, excludeInstances, stayClose)
 	end
 	local offsets = stayClose and {
 		Vector3.zero, Vector3.new(2, 0, 0), Vector3.new(-2, 0, 0), Vector3.new(0, 0, 2), Vector3.new(0, 0, -2),
-		Vector3.new(3, 0, 3), Vector3.new(-3, 0, 3), Vector3.new(3, 0, -3), Vector3.new(-3, 0, -3)
+		Vector3.new(3, 0, 3), Vector3.new(-3, 0, 3), Vector3.new(3, 0, -3), Vector3.new(-3, 0, -3),
 	} or {
 		Vector3.zero, Vector3.new(6, 0, 0), Vector3.new(-6, 0, 0), Vector3.new(0, 0, 6), Vector3.new(0, 0, -6),
-		Vector3.new(8, 0, 8), Vector3.new(-8, 0, 8), Vector3.new(8, 0, -8), Vector3.new(-8, 0, -8)
+		Vector3.new(8, 0, 8), Vector3.new(-8, 0, 8), Vector3.new(8, 0, -8), Vector3.new(-8, 0, -8),
 	}
 	for _, offset in ipairs(offsets) do
 		local result = workspace:Raycast(position + offset + Vector3.new(0, 6, 0), Vector3.new(0, -90, 0), params)
-		local candidatePosition = result and (result.Position + Vector3.new(0, 4, 0)) or (position + offset + Vector3.new(0, 4, 0))
-		if hasRoom(candidatePosition) then return CFrame.new(candidatePosition) end
+		local candidate = result and (result.Position + Vector3.new(0, 4, 0)) or (position + offset + Vector3.new(0, 4, 0))
+		if hasRoom(candidate) then return CFrame.new(candidate) end
 	end
 	return CFrame.new(position + Vector3.new(0, 4, 0))
 end
@@ -1133,73 +1229,66 @@ function Teleport.GetItemCFrame(itemPart, excludeInstances)
 	local overlapParams = OverlapParams.new()
 	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
 	overlapParams.FilterDescendantsInstances = excludeInstances or {}
-	local function hasRoom(candidatePosition)
-		local touching = workspace:GetPartBoundsInBox(CFrame.new(candidatePosition + Vector3.new(0, 1.8, 0)), Vector3.new(2.8, 4.4, 2.8), overlapParams)
+	local function hasRoom(candidate)
+		local touching = workspace:GetPartBoundsInBox(CFrame.new(candidate + Vector3.new(0, 1.8, 0)), Vector3.new(2.8, 4.4, 2.8), overlapParams)
 		for _, part in ipairs(touching) do
 			if part ~= itemPart and part.CanCollide and part.Transparency < 0.95 then return false end
 		end
 		return true
 	end
-	local function canSeeItem(candidatePosition)
+	local function canSeeItem(candidate)
 		local itemFocus = position + Vector3.new(0, 1, 0)
-		local viewPosition = candidatePosition + Vector3.new(0, 1.6, 0)
+		local viewPosition = candidate + Vector3.new(0, 1.6, 0)
 		local direction = itemFocus - viewPosition
 		if direction.Magnitude <= 0.1 then return true end
 		local result = workspace:Raycast(viewPosition, direction, params)
 		return not result or (result.Position - itemFocus).Magnitude <= 1.5
 	end
 	local roofResult = workspace:Raycast(position + Vector3.new(0, 0.5, 0), Vector3.new(0, 7, 0), params)
-	local hasRoofAbove = roofResult and roofResult.Instance and roofResult.Instance.CanCollide and roofResult.Instance.Transparency < 0.95
+	local hasRoof = roofResult and roofResult.Instance and roofResult.Instance.CanCollide and roofResult.Instance.Transparency < 0.95
 	local centerOffsets = { Vector3.zero, Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1) }
 	local roofOffsets = {
 		Vector3.new(0.8, 0, 0), Vector3.new(-0.8, 0, 0), Vector3.new(0, 0, 0.8), Vector3.new(0, 0, -0.8),
 		Vector3.new(1.4, 0, 1.4), Vector3.new(-1.4, 0, 1.4), Vector3.new(1.4, 0, -1.4), Vector3.new(-1.4, 0, -1.4),
-		Vector3.new(2, 0, 0), Vector3.new(-2, 0, 0), Vector3.new(0, 0, 2), Vector3.new(0, 0, -2)
+		Vector3.new(2, 0, 0), Vector3.new(-2, 0, 0), Vector3.new(0, 0, 2), Vector3.new(0, 0, -2),
 	}
 	local sideOffsets = {
 		Vector3.new(3, 0, 0), Vector3.new(-3, 0, 0), Vector3.new(0, 0, 3), Vector3.new(0, 0, -3),
-		Vector3.new(4, 0, 4), Vector3.new(-4, 0, 4), Vector3.new(4, 0, -4), Vector3.new(-4, 0, -4)
+		Vector3.new(4, 0, 4), Vector3.new(-4, 0, 4), Vector3.new(4, 0, -4), Vector3.new(-4, 0, -4),
 	}
-	local searchOffsets = hasRoofAbove and roofOffsets or centerOffsets
-	if not hasRoofAbove then
-		local rayStartHeight = math.min((itemPart.Size.Y / 2) + 1.5, 4)
-		local result = workspace:Raycast(position + Vector3.new(0, rayStartHeight, 0), Vector3.new(0, -35, 0), params)
+	local searchOffsets = hasRoof and roofOffsets or centerOffsets
+	local rayStart = math.min((itemPart.Size.Y / 2) + 1.5, 4)
+	if not hasRoof then
+		local result = workspace:Raycast(position + Vector3.new(0, rayStart, 0), Vector3.new(0, -35, 0), params)
 		if result and result.Position.Y <= position.Y + 0.6 and position.Y - result.Position.Y <= 18 then
-			local candidatePosition = result.Position + Vector3.new(0, 4, 0)
-			if hasRoom(candidatePosition) then return CFrame.new(candidatePosition) end
+			local candidate = result.Position + Vector3.new(0, 4, 0)
+			if hasRoom(candidate) then return CFrame.new(candidate) end
 		end
 	end
 	for _, offset in ipairs(searchOffsets) do
-		local rayStartHeight = math.min((itemPart.Size.Y / 2) + 1.5, 4)
-		local result = workspace:Raycast(position + offset + Vector3.new(0, rayStartHeight, 0), Vector3.new(0, -35, 0), params)
+		local result = workspace:Raycast(position + offset + Vector3.new(0, rayStart, 0), Vector3.new(0, -35, 0), params)
 		if result and result.Position.Y <= position.Y + 0.6 and position.Y - result.Position.Y <= 18 then
-			local candidatePosition = result.Position + Vector3.new(0, 4, 0)
-			if hasRoom(candidatePosition) and (not hasRoofAbove or canSeeItem(candidatePosition)) then
-				return CFrame.new(candidatePosition)
-			end
+			local candidate = result.Position + Vector3.new(0, 4, 0)
+			if hasRoom(candidate) and (not hasRoof or canSeeItem(candidate)) then return CFrame.new(candidate) end
 		end
 	end
 	for _, offset in ipairs(searchOffsets) do
 		local result = workspace:Raycast(position + offset + Vector3.new(0, 1.5, 0), Vector3.new(0, -20, 0), params)
 		if result and math.abs(result.Position.Y - position.Y) <= 12 then
-			local candidatePosition = result.Position + Vector3.new(0, 4, 0)
-			if hasRoom(candidatePosition) and (not hasRoofAbove or canSeeItem(candidatePosition)) then
-				return CFrame.new(candidatePosition)
-			end
+			local candidate = result.Position + Vector3.new(0, 4, 0)
+			if hasRoom(candidate) and (not hasRoof or canSeeItem(candidate)) then return CFrame.new(candidate) end
 		end
 	end
 	for _, offset in ipairs(searchOffsets) do
-		local candidatePosition = position + offset + Vector3.new(0, 4, 0)
-		if hasRoom(candidatePosition) and (not hasRoofAbove or canSeeItem(candidatePosition)) then
-			return CFrame.new(candidatePosition)
-		end
+		local candidate = position + offset + Vector3.new(0, 4, 0)
+		if hasRoom(candidate) and (not hasRoof or canSeeItem(candidate)) then return CFrame.new(candidate) end
 	end
-	if hasRoofAbove then
+	if hasRoof then
 		for _, offset in ipairs(sideOffsets) do
 			local result = workspace:Raycast(position + offset + Vector3.new(0, 1.5, 0), Vector3.new(0, -20, 0), params)
 			if result and math.abs(result.Position.Y - position.Y) <= 12 then
-				local candidatePosition = result.Position + Vector3.new(0, 4, 0)
-				if hasRoom(candidatePosition) and canSeeItem(candidatePosition) then return CFrame.new(candidatePosition) end
+				local candidate = result.Position + Vector3.new(0, 4, 0)
+				if hasRoom(candidate) and canSeeItem(candidate) then return CFrame.new(candidate) end
 			end
 		end
 	end
@@ -1224,15 +1313,18 @@ function Teleport.ToLocation(locationName, position, forceTeleport)
 		end
 	end
 	if typeof(position) ~= "Vector3" then
-		createNotification("Teleport", "Could not find location: " .. tostring(locationName), "Error")
+		createNotification("Teleport", "Unknown location: " .. tostring(locationName), "Error")
 		return
 	end
-	local character, root = Wait.ForCharacter(player, 6)
+	local character, root = Net.WaitForStable(0.6)
+	if not character or not root then
+		character, root = Wait.ForCharacter(6)
+	end
 	if not character or not root then
 		createNotification("Teleport", "Could not find your character.", "Error")
 		return
 	end
-	Teleport.MoveRoot(root, Teleport.GetGroundCFrame(position, { character }))
+	Net.Teleport(root, Teleport.GetGroundCFrame(position, { character }))
 	if not forceTeleport then
 		Teleport.AddStrike()
 		Teleport.StartFBlock()
@@ -1240,6 +1332,9 @@ function Teleport.ToLocation(locationName, position, forceTeleport)
 	createNotification("Teleport", "Teleported to " .. locationName)
 end
 
+--==================================================================
+-- Bus helpers
+--==================================================================
 function Teleport.GetBusCandidateFromObject(object)
 	local current = object
 	local candidate = nil
@@ -1269,8 +1364,6 @@ function Teleport.GetObjectWorldPosition(object)
 	if object:IsA("Model") then
 		local ok, pivot = pcall(function() return object:GetPivot() end)
 		if ok and pivot then return pivot.Position end
-		local boxOk, cframe = pcall(function() return object:GetBoundingBox() end)
-		if boxOk and cframe then return cframe.Position end
 	end
 	return nil
 end
@@ -1281,8 +1374,7 @@ function Teleport.IsSchoolHouseBusCandidate(candidate)
 end
 
 function Teleport.FindSchoolBusTopTarget()
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local root = Net.GetRoot()
 	local seen = {}
 	local bestCandidate, bestParts, bestDistance = nil, nil, math.huge
 	for _, object in ipairs(workspace:GetDescendants()) do
@@ -1315,19 +1407,8 @@ function Teleport.MakeBusCollidable(parts)
 	end
 end
 
-function Teleport.ClearBusTopRidePlatform()
-	if Teleport.BusTopRideConnection then
-		Teleport.BusTopRideConnection:Disconnect()
-		Teleport.BusTopRideConnection = nil
-	end
-	if Teleport.BusTopRidePlatform and Teleport.BusTopRidePlatform.Parent then Teleport.BusTopRidePlatform:Destroy() end
-	Teleport.BusTopRidePlatform = nil
-	Teleport.BusTopRideLastCFrame = nil
-end
-
 function Teleport.GetBusTopCFrame(candidate, parts)
-	local topPart = nil
-	local topY = -math.huge
+	local topPart, topY = nil, -math.huge
 	for _, part in ipairs(parts or {}) do
 		if part and part.Parent then
 			local partTopY = part.Position.Y + (part.Size.Y * 0.5)
@@ -1350,85 +1431,78 @@ function Teleport.GetBusTopCFrame(candidate, parts)
 	return CFrame.new(targetPosition), CFrame.new(platformPosition), topPart
 end
 
-function Teleport.IsRootOnBusTopRide(root, platformCFrame)
-	if not root or not platformCFrame then return false end
-	local localPosition = platformCFrame:PointToObjectSpace(root.Position)
-	return math.abs(localPosition.X) <= 18 and math.abs(localPosition.Z) <= 18
-		and localPosition.Y >= -4 and localPosition.Y <= 12
-end
-
-function Teleport.CreateBusTopRidePlatform(candidate, parts, platformCFrame, topPart)
-	Teleport.ClearBusTopRidePlatform()
-	if not platformCFrame then return end
-	local platform = Instance.new("Part")
-	platform.Name = "Part"
-	platform.Size = Vector3.new(18, 0.3, 18)
-	platform.CFrame = platformCFrame
-	platform.Anchored = topPart == nil
-	platform.Massless = true
-	platform.CanCollide = true
-	platform.CanTouch = false
-	platform.CanQuery = false
-	platform.Transparency = 1
-	platform.Material = Enum.Material.SmoothPlastic
-	platform.CustomPhysicalProperties = PhysicalProperties.new(0.7, 1, 0, 100, 0)
-	platform.Parent = workspace
-	if topPart and topPart.Parent then
-		local weld = Instance.new("WeldConstraint")
-		weld.Name = "Part"
-		weld.Part0 = platform
-		weld.Part1 = topPart
-		weld.Parent = platform
-	end
-	Teleport.BusTopRidePlatform = platform
-	Teleport.BusTopRideLastCFrame = platformCFrame
-	Teleport.BusTopRideConnection = RunService.Heartbeat:Connect(function(dt)
-		if not platform.Parent or not candidate or not candidate.Parent or (topPart and not topPart.Parent) then
-			Teleport.ClearBusTopRidePlatform()
-			return
-		end
-		local _, nextPlatformCFrame = Teleport.GetBusTopCFrame(candidate, parts)
-		if nextPlatformCFrame then
-			local lastCFrame = Teleport.BusTopRideLastCFrame or platform.CFrame
-			local delta = nextPlatformCFrame.Position - lastCFrame.Position
-			local horizontalDelta = Vector3.new(delta.X, 0, delta.Z)
-			if platform.Anchored then platform.CFrame = nextPlatformCFrame end
-			local character = player.Character
-			local root = character and character:FindFirstChild("HumanoidRootPart")
-			if root and Teleport.IsRootOnBusTopRide(root, lastCFrame) and horizontalDelta.Magnitude > 0.001 and horizontalDelta.Magnitude < 80 then
-				root.CFrame = root.CFrame + horizontalDelta
-				local velocity = root.AssemblyLinearVelocity
-				local followDt = math.max(dt or 0, 1 / 240)
-				root.AssemblyLinearVelocity = Vector3.new(horizontalDelta.X / followDt, velocity.Y, horizontalDelta.Z / followDt)
-			end
-			Teleport.BusTopRideLastCFrame = nextPlatformCFrame
-		end
-	end)
-end
-
 function Teleport.ToSchoolBusTop()
 	if not Teleport.CanTeleport(Teleport.DefaultDebounce) then return end
-	local character, root = Wait.ForCharacter(player, 6)
+	local character, root = Net.WaitForStable(0.6)
+	if not character or not root then
+		character, root = Wait.ForCharacter(6)
+	end
 	if not character or not root then
 		createNotification("School Bus", "Could not find your character.", "Error")
 		return
 	end
 	local bus, parts = Teleport.FindSchoolBusTopTarget()
-	local targetCFrame, platformCFrame, topPart = Teleport.GetBusTopCFrame(bus, parts)
+	local targetCFrame = Teleport.GetBusTopCFrame(bus, parts)
 	if not bus or not targetCFrame then
-		createNotification("School Bus", "Could not find a bus outside the schoolhouse area.", "Warning")
+		createNotification("School Bus", "No bus outside the schoolhouse.", "Warning")
 		return
 	end
 	Teleport.MakeBusCollidable(parts)
-	Teleport.CreateBusTopRidePlatform(bus, parts, platformCFrame, topPart)
-	if UI then
-		UI.SkipNextBusLandingLockUntil = os.clock() + 3
-		UI.BusLandingWasInBus = false
-	end
-	Teleport.MoveRoot(root, targetCFrame)
+	Net.Teleport(root, targetCFrame)
 	Teleport.AddFixedStrike(Teleport.DefaultMaxStrikes, Teleport.DefaultCooldown)
 	Teleport.StartFBlock()
-	createNotification("School Bus", "Teleported on top of the bus.", "Success")
+	createNotification("School Bus", "On top of the bus.", "Success")
+end
+
+--==================================================================
+-- Item search
+--==================================================================
+local itemNames = {
+	"Apple", "Bandage", "Boba", "Bomb", "Bull's Essence", "Cube of Ice", "First Aid Kit",
+	"Forcefield Crystal", "Frog Potion", "Gravitation Shard", "Healing Potion", "Lightning Potion",
+	"Potion of Strength", "Speed Potion", "Sphere of Fury", "Tomahawk", "True Power", "Bombs",
+}
+local autoCollectPriority = {
+	"True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion",
+	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion",
+}
+local permanentUseItems = { "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion", "Frog Potion" }
+local healingItems = { "First Aid Kit", "Healing Potion", "Apple", "Bandage" }
+local priorityHotbarItems = { "True Power", "Gravitation Shard", "Lightning Potion", "Forcefield Crystal", "Tomahawk" }
+local backpackSortItems = { "First Aid Kit", "Healing Potion", "Apple", "Bandage", "Sphere of Fury", "Cube of Ice", "Bomb", "Bombs" }
+
+local itemNameAliases = { ["Bull's Essence"] = { "Bull's essence" }, ["Sphere of Fury"] = { "Sphere of fury" } }
+
+local normalizeName = Utility.NormalizeName
+
+local function matchesItem(toolName, itemList)
+	if not toolName or not itemList then return false end
+	local normalized = normalizeName(toolName)
+	for _, itemName in ipairs(itemList) do
+		if normalized == normalizeName(itemName) then return true end
+	end
+	return false
+end
+
+local function strictItemNameMatches(candidateName, wantedName)
+	if candidateName == wantedName or normalizeName(candidateName) == normalizeName(wantedName) then return true end
+	local aliases = itemNameAliases[wantedName]
+	if aliases then
+		for _, alias in ipairs(aliases) do
+			if candidateName == alias or normalizeName(candidateName) == normalizeName(alias) then return true end
+		end
+	end
+	return false
+end
+
+function Items.GetSearchRoot()
+	local exact = workspace:FindFirstChild(Items.SearchRootName)
+	if exact then return exact end
+	local wanted = string.lower(Items.SearchRootName)
+	for _, child in ipairs(workspace:GetChildren()) do
+		if string.lower(child.Name) == wanted then return child end
+	end
+	return nil
 end
 
 Items.SearchCache = {}
@@ -1440,22 +1514,10 @@ Items.SearchCacheDirty = true
 Items.SearchCacheRoot = nil
 Items.SearchCacheRootConnections = {}
 
-function Items.GetSearchRoot()
-	local exactRoot = workspace:FindFirstChild(Items.SearchRootName)
-	if exactRoot then return exactRoot end
-	local wantedName = string.lower(Items.SearchRootName)
-	for _, child in ipairs(workspace:GetChildren()) do
-		if string.lower(child.Name) == wantedName then return child end
-	end
-	return nil
-end
-
 function Items.MarkSearchCacheDirty() Items.SearchCacheDirty = true end
 
 function Items.ClearSearchRootConnections()
-	for _, connection in ipairs(Items.SearchCacheRootConnections) do
-		if connection then connection:Disconnect() end
-	end
+	for _, connection in ipairs(Items.SearchCacheRootConnections) do connection:Disconnect() end
 	Items.SearchCacheRootConnections = {}
 end
 
@@ -1485,7 +1547,7 @@ function Items.RebuildSearchCache()
 		local results = {}
 		local lookup = Items.SearchNameLookup
 		for _, object in ipairs(children) do
-			if not lookup or lookup[Utility.NormalizeName(object.Name)] then table.insert(results, object) end
+			if not lookup or lookup[normalizeName(object.Name)] then table.insert(results, object) end
 		end
 		Items.SearchCache = results
 		Items.SearchChildrenCache = children
@@ -1493,7 +1555,7 @@ function Items.RebuildSearchCache()
 		Items.SearchCacheDirty = false
 	end)
 	Items.SearchCacheBusy = false
-	if not ok then warn("[SVCLUTCHER HUB] search cache: " .. tostring(err)) end
+	if not ok then warn("[SVCLUTCHER] search cache: " .. tostring(err)) end
 end
 
 function Items.GetSearchDescendants()
@@ -1506,45 +1568,34 @@ function Items.GetSearchChildren()
 	return Items.SearchChildrenCache
 end
 
-local itemNameAliases = { ["Bull's Essence"] = { "Bull's essence" }, ["Sphere of Fury"] = { "Sphere of fury" } }
-local getFullCollectibleSearchPool
-local getItemTeleportDiscoveryPool
-local getStrictItemMatchObject
+function getFullCollectibleSearchPool() return Items.GetSearchChildren() end
 
-local function strictItemNameMatches(candidateName, wantedName)
-	local normalizedCandidate = Utility.NormalizeName(candidateName)
-	local normalizedWanted = Utility.NormalizeName(wantedName)
-	if candidateName == wantedName or normalizedCandidate == normalizedWanted then return true end
-	local aliases = itemNameAliases[wantedName]
-	if aliases then
-		for _, alias in ipairs(aliases) do
-			if candidateName == alias or normalizedCandidate == Utility.NormalizeName(alias) then return true end
-		end
+function getStrictItemMatchObject(object, wantedName)
+	local current = object
+	while current and current ~= workspace do
+		if strictItemNameMatches(current.Name, wantedName) then return current end
+		current = current.Parent
 	end
-	return false
+	return nil
 end
 
+local function itemNameMatches(object, wantedName) return getStrictItemMatchObject(object, wantedName) ~= nil end
+
 function Items.FindManualItem(itemName)
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local root = Net.GetRoot()
 	if not root then return nil, nil end
 	local closestObject, closestPart, closestDistance = nil, nil, math.huge
-	local searchPool = getItemTeleportDiscoveryPool and getItemTeleportDiscoveryPool()
-		or (getFullCollectibleSearchPool and getFullCollectibleSearchPool()) or Items.GetSearchDescendants()
-	for _, object in ipairs(searchPool) do
-		local matchObject = getStrictItemMatchObject and getStrictItemMatchObject(object, itemName) or nil
-		if matchObject or strictItemNameMatches(object.Name, itemName) then
-			local itemObject = matchObject or object
-			if Utility.GetObjectCFrame(itemObject) then
-				local part = itemObject:IsA("BasePart") and itemObject or itemObject:FindFirstChildWhichIsA("BasePart", true)
-				if part and part.Parent and part:IsDescendantOf(workspace) and part.Transparency < 0.95
-					and part.Size.X > 0 and part.Size.Y > 0 and part.Size.Z > 0 then
-					local distance = (root.Position - part.Position).Magnitude
-					if distance < closestDistance then
-						closestDistance = distance
-						closestObject = itemObject
-						closestPart = part
-					end
+	for _, object in ipairs(Items.GetSearchDescendants()) do
+		local matchObject = getStrictItemMatchObject(object, itemName)
+		if matchObject then
+			local part = matchObject:IsA("BasePart") and matchObject or matchObject:FindFirstChildWhichIsA("BasePart", true)
+			if part and part.Parent and part:IsDescendantOf(workspace) and part.Transparency < 0.95
+				and part.Size.X > 0 and part.Size.Y > 0 and part.Size.Z > 0 then
+				local distance = (root.Position - part.Position).Magnitude
+				if distance < closestDistance then
+					closestDistance = distance
+					closestObject = matchObject
+					closestPart = part
 				end
 			end
 		end
@@ -1554,40 +1605,45 @@ end
 
 function Items.TeleportTo(itemName)
 	if not Teleport.CanTeleport(Items.TeleportDebounce) then return end
-	local character, root = Wait.ForCharacter(player, 5)
+	local character, root = Net.WaitForStable(0.5)
+	if not character or not root then
+		character, root = Wait.ForCharacter(5)
+	end
 	if not character or not root then
 		createNotification("Items", "Could not find your character.", "Error")
 		return
 	end
 	local itemObject, itemPart = Items.FindManualItem(itemName)
 	if not itemObject or not itemPart then
-		createNotification("Items", itemName .. " is not currently available.")
+		createNotification("Items", itemName .. " is not available.")
 		return
 	end
-	Wait.Sleep(0.08)
-	if not itemObject.Parent or not itemPart.Parent or not itemPart:IsDescendantOf(workspace) or itemPart.Transparency >= 0.95 then
-		createNotification("Items", itemName .. " disappeared before teleporting.")
+	Wait.Sleep(0.06)
+	if not itemObject.Parent or not itemPart.Parent or itemPart.Transparency >= 0.95 then
+		createNotification("Items", itemName .. " vanished before teleporting.")
 		return
 	end
-	Teleport.MoveRoot(root, Teleport.GetItemCFrame(itemPart, { character, itemObject }), itemPart.Position)
-	Teleport.StabilizeItemView(root, itemPart)
+	Net.Teleport(root, Teleport.GetItemCFrame(itemPart, { character, itemObject }), itemPart.Position)
 	Teleport.AddStrike()
 	Teleport.StartFBlock()
 	createNotification("Items", "Teleported to " .. itemName)
 end
 
+--==================================================================
+-- Movement pause
+--==================================================================
 local movementSave = nil
 
 local function setMovementPaused(paused)
 	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local humanoid = Net.GetHumanoid(character)
 	Items.MovementPaused = paused == true
 	if not humanoid then return end
 	if paused then
 		if not movementSave or movementSave.Character ~= character then
 			movementSave = {
 				Character = character, WalkSpeed = humanoid.WalkSpeed, JumpPower = humanoid.JumpPower,
-				JumpHeight = humanoid.JumpHeight, AutoRotate = humanoid.AutoRotate
+				JumpHeight = humanoid.JumpHeight, AutoRotate = humanoid.AutoRotate,
 			}
 		end
 		humanoid.WalkSpeed = 0
@@ -1605,15 +1661,19 @@ local function setMovementPaused(paused)
 	end
 end
 
+--==================================================================
+-- Crates
+--==================================================================
 function Items.GetCratePart(crate)
 	if not crate or not crate.Parent or not crate:IsDescendantOf(workspace) then return nil end
 	if crate:IsA("BasePart") then
 		Items.CratePartCache[crate] = crate
 		return crate
 	end
-	local cachedPart = Items.CratePartCache[crate]
-	if cachedPart and cachedPart.Parent and cachedPart:IsDescendantOf(crate) then return cachedPart end
-	local part = crate:IsA("Model") and (crate.PrimaryPart or crate:FindFirstChildWhichIsA("BasePart", true)) or crate:FindFirstChildWhichIsA("BasePart", true)
+	local cached = Items.CratePartCache[crate]
+	if cached and cached.Parent and cached:IsDescendantOf(crate) then return cached end
+	local part = crate:IsA("Model") and (crate.PrimaryPart or crate:FindFirstChildWhichIsA("BasePart", true))
+		or crate:FindFirstChildWhichIsA("BasePart", true)
 	if part then Items.CratePartCache[crate] = part end
 	return part
 end
@@ -1624,10 +1684,10 @@ function Items.GetShipmentCratesRoot()
 end
 
 function Items.GetShipmentCrates()
-	local cratesRoot = Items.GetShipmentCratesRoot()
+	local root = Items.GetShipmentCratesRoot()
 	local crates = {}
-	if not cratesRoot then return crates end
-	for _, object in ipairs(cratesRoot:GetChildren()) do
+	if not root then return crates end
+	for _, object in ipairs(root:GetChildren()) do
 		if object.Name == "Crate" then table.insert(crates, object) end
 	end
 	return crates
@@ -1646,10 +1706,10 @@ function Items.GetCrateRoot(object)
 end
 
 function Items.RefreshCrates()
-	local liveCrates = {}
+	local live = {}
 	for _, crate in ipairs(Items.Crates) do
 		if Items.GetCratePart(crate) then
-			table.insert(liveCrates, crate)
+			table.insert(live, crate)
 		else
 			Items.KnownCrates[crate] = nil
 			Items.CratePartCache[crate] = nil
@@ -1657,479 +1717,82 @@ function Items.RefreshCrates()
 			Items.CrateUsedCache[crate] = nil
 		end
 	end
-	Items.Crates = liveCrates
-	if Items.CrateButtonLabel then
-		Items.CrateButtonLabel.Text = #Items.Crates > 0 and ("Meteor Crate (" .. tostring(#Items.Crates) .. ")") or "Meteor Crate (none spawned)"
-	end
+	Items.Crates = live
 end
 
-function Items.TrackCrate(crate, notify)
+function Items.TrackCrate(crate)
 	local crateRoot = Items.GetCrateRoot(crate)
 	if not crateRoot then return end
-	local current = crateRoot.Parent
-	while current and current ~= workspace do
-		if Items.KnownCrates[current] then return end
-		current = current.Parent
-	end
-	for knownCrate in pairs(Items.KnownCrates) do
-		if knownCrate.Parent and knownCrate:IsDescendantOf(crateRoot) then Items.KnownCrates[knownCrate] = nil end
-	end
 	if Items.KnownCrates[crateRoot] then return end
 	Items.KnownCrates[crateRoot] = true
 	Items.CratePartCache[crateRoot] = Items.GetCratePart(crateRoot)
 	Items.CrateFireCache[crateRoot] = nil
 	Items.CrateUsedCache[crateRoot] = nil
 	table.insert(Items.Crates, crateRoot)
-	if not Items.CrateWatcherBooting then Items.RefreshCrates() end
-	if notify then
-		local now = os.clock()
-		if now - (Items.LastCrateNotificationAt or 0) >= Items.CrateNotificationCooldown then
-			Items.LastCrateNotificationAt = now
-			createNotification("Meteor Crate", "Crate detected.", "Info")
-		end
-		if Items.FastCollectCratesEnabled and not Items.CollectCratesBusy then
-			task.defer(function() if Items.TryStartAutoCollectCrates then Items.TryStartAutoCollectCrates() end end)
-		end
+	local now = os.clock()
+	if now - Items.LastCrateNotificationAt >= 3 then
+		Items.LastCrateNotificationAt = now
+		createNotification("Meteor Crate", "Crate detected.", "Info")
 	end
-	table.insert(Items.CrateWatcherConnections, crateRoot.AncestryChanged:Connect(function()
-		if not crateRoot.Parent then
-			Items.KnownCrates[crateRoot] = nil
-			Items.CratePartCache[crateRoot] = nil
-			Items.CrateFireCache[crateRoot] = nil
-			Items.CrateUsedCache[crateRoot] = nil
-		end
-		Items.RefreshCrates()
-	end))
 end
 
-function Items.ClearFastCollectCratesBox()
-	if Items.FastCollectCratesBox then
-		pcall(function() Items.FastCollectCratesBox:Destroy() end)
-		Items.FastCollectCratesBox = nil
+function Items.ScanCratesNow()
+	local root = Items.GetShipmentCratesRoot()
+	if not root then return end
+	for _, object in ipairs(root:GetChildren()) do
+		if object.Name == "Crate" then Items.TrackCrate(object) end
 	end
-	table.clear(Items.FastCollectCratesNearbyCache)
+	Items.RefreshCrates()
+end
+
+function Items.ClearCrateWatcher()
+	for _, connection in ipairs(Items.CrateWatcherConnections) do
+		pcall(function() connection:Disconnect() end)
+	end
+	table.clear(Items.CrateWatcherConnections)
+	table.clear(Items.Crates)
+	table.clear(Items.KnownCrates)
 	table.clear(Items.CratePartCache)
 	table.clear(Items.CrateFireCache)
 	table.clear(Items.CrateUsedCache)
-	Items.FastCollectCratesLastNearbyScan = 0
+	Items.CrateWatcherRoot = nil
 end
 
-function Items.UpdateFastCollectCratesBox(root)
-	if not Items.FastCollectCratesEnabled or not root or not root.Parent then
-		Items.ClearFastCollectCratesBox()
-		return nil
-	end
-	local box = Items.FastCollectCratesBox
-	if not box or not box.Parent then
-		box = Instance.new("Part")
-		box.Name = "Part"
-		box.Size = Items.FastCollectCratesBoxSize
-		box.Anchored = true
-		box.CanCollide = false
-		box.CanTouch = false
-		box.CanQuery = false
-		box.Transparency = 1
-		box.Color = Color3.fromRGB(255, 64, 64)
-		box.Material = Enum.Material.Neon
-		box.Parent = workspace
-		Items.FastCollectCratesBox = box
-	end
-	box.Size = Items.FastCollectCratesBoxSize
-	box.CFrame = root.CFrame
-	return box
-end
-
-function Items.IsCratePartInFastCollectBox(cratePart, root)
-	if not cratePart or not cratePart.Parent or not root or not root.Parent then return false end
-	local relativePosition = root.CFrame:PointToObjectSpace(cratePart.Position)
-	local halfSize = Items.FastCollectCratesBoxSize / 2
-	return math.abs(relativePosition.X) <= halfSize.X
-		and math.abs(relativePosition.Y) <= halfSize.Y
-		and math.abs(relativePosition.Z) <= halfSize.Z
-end
-
-function Items.GetNearbyCrateParts(root)
-	local parts = {}
-	local seen = {}
-	if not root or not root.Parent then return parts end
-	local now = os.clock()
-	if now - (Items.FastCollectCratesLastNearbyScan or 0) < Items.FastCollectCratesNearbyScanInterval then
-		return Items.FastCollectCratesNearbyCache or parts
-	end
-	Items.FastCollectCratesLastNearbyScan = now
-	for _, crateRoot in ipairs(Items.GetShipmentCrates()) do
-		local cratePart = Items.GetCratePart(crateRoot)
-		if cratePart and not seen[crateRoot] and Items.IsCratePartInFastCollectBox(cratePart, root) then
-			seen[crateRoot] = true
-			table.insert(parts, cratePart)
-			Items.TrackCrate(crateRoot, false)
-		end
-	end
-	Items.FastCollectCratesNearbyCache = parts
-	return parts
-end
-
-function Items.GetTrackedCrateParts(root)
-	local parts = {}
-	local seen = {}
-	if os.clock() - (Items.FastCollectCratesLastScan or 0) >= Items.FastCollectCratesScanInterval then
-		Items.FastCollectCratesLastScan = os.clock()
-		Items.ScanCratesNow()
-	else
-		Items.RefreshCrates()
-	end
-	for _, crate in ipairs(Items.Crates) do
-		local part = Items.GetCratePart(crate)
-		if part and (not root or Items.IsCratePartInFastCollectBox(part, root)) then
-			seen[crate] = true
-			table.insert(parts, part)
-		end
-	end
-	if root then
-		for _, part in ipairs(Items.GetNearbyCrateParts(root)) do
-			local crateRoot = Items.GetCrateRoot(part) or part
-			if not seen[crateRoot] then
-				seen[crateRoot] = true
-				table.insert(parts, part)
-			end
-		end
-	end
-	return parts
-end
-
-function Items.StartFastCollectCrates()
-	if Items.FastCollectCratesThread then return end
-	Items.FastCollectCratesThread = task.spawn(function()
-		while Items.FastCollectCratesEnabled do
-			local character = player.Character
-			local root = character and character:FindFirstChild("HumanoidRootPart")
-			Items.UpdateFastCollectCratesBox(root)
-			if not Items.CollectCratesBusy then
-				for _, cratePart in ipairs(Items.GetTrackedCrateParts(root)) do
-					if not Items.FastCollectCratesEnabled then break end
-					Items.SlapCrate(cratePart)
+function Items.StartCrateWatcher()
+	local root = Items.GetShipmentCratesRoot()
+	if not root then
+		task.spawn(function()
+			for _ = 1, 300 do
+				task.wait(1)
+				root = Items.GetShipmentCratesRoot()
+				if root then
+					Items.StartCrateWatcher()
+					return
 				end
 			end
-			task.wait(Items.FastCollectCratesInterval)
-		end
-		Items.FastCollectCratesThread = nil
-	end)
-end
-
-function Items.SetFastCollectCrates(state, silent)
-	Items.FastCollectCratesEnabled = state == true
-	if Items.FastCollectCratesEnabled then
-		Items.StartCrateWatcher()
-		Items.StartFastCollectCrates()
-		task.defer(function() if Items.TryStartAutoCollectCrates then Items.TryStartAutoCollectCrates() end end)
-		if not silent then createNotification("Auto collect crates", "Auto collect crates enabled.", "Success") end
-	else
-		Items.ClearFastCollectCratesBox()
-		if not silent then createNotification("Auto collect crates", "Auto collect crates disabled.") end
-	end
-end
-
-function Items.StartCrateAura()
-	if Items.CrateAuraThread then return end
-	Items.CrateAuraThread = task.spawn(function()
-		while Items.CrateAuraEnabled do
-			local character = player.Character
-			local root = character and character:FindFirstChild("HumanoidRootPart")
-			if root then
-				for _, cratePart in ipairs(Items.GetTrackedCrateParts(root)) do
-					if not Items.CrateAuraEnabled then break end
-					Items.SlapCrate(cratePart)
-				end
-			end
-			task.wait(Items.CrateAuraInterval)
-		end
-		Items.CrateAuraThread = nil
-	end)
-end
-
-function Items.SetCrateAura(state, silent)
-	Items.CrateAuraEnabled = state == true
-	if Items.CrateAuraEnabled then
-		Items.StartCrateWatcher()
-		Items.StartCrateAura()
-		if not silent then createNotification("Crate Aura", "Crate Aura enabled.", "Success") end
-	elseif not silent then
-		createNotification("Crate Aura", "Crate Aura disabled.")
-	end
-end
-
-function Items.FindNearestCrate()
-	Items.ScanCratesNow()
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local nearestCrate, nearestPart, nearestDistance = nil, nil, math.huge
-	for _, crate in ipairs(Items.Crates) do
-		local part = Items.GetCratePart(crate)
-		if part then
-			local distance = root and (root.Position - part.Position).Magnitude or 0
-			if distance < nearestDistance then
-				nearestDistance = distance
-				nearestCrate = crate
-				nearestPart = part
-			end
-		end
-	end
-	return nearestCrate, nearestPart
-end
-
-function Items.TeleportToCrate()
-	if not Teleport.CanTeleport(Items.TeleportDebounce) then return end
-	local character, root = Wait.ForCharacter(player, 5)
-	if not character or not root then return end
-	local crate, part = Items.FindNearestCrate()
-	if not crate or not part then return end
-	Teleport.MoveRoot(root, CFrame.new(part.Position + Vector3.new(0, (part.Size.Y / 2) + 4, 0)))
-	Teleport.AddStrike()
-	Teleport.StartFBlock()
-end
-
-function Items.ClearCrateCollectPart()
-	if Items.CrateCollectPart then
-		pcall(function() Items.CrateCollectPart:Destroy() end)
-		Items.CrateCollectPart = nil
-	end
-end
-
-function Items.GetCrateUnderMapCFrame(crate, cratePart)
-	local centerPosition = cratePart.Position
-	local bottomY = cratePart.Position.Y - (cratePart.Size.Y / 2)
-	if crate and crate:IsA("Model") then
-		local ok, modelCFrame, modelSize = pcall(function() return crate:GetBoundingBox() end)
-		if ok and modelCFrame and modelSize then
-			centerPosition = modelCFrame.Position
-			bottomY = modelCFrame.Position.Y - (modelSize.Y / 2)
-		end
-	elseif crate and crate:IsA("BasePart") then
-		centerPosition = crate.Position
-		bottomY = crate.Position.Y - (crate.Size.Y / 2)
-	end
-	return CFrame.new(Vector3.new(centerPosition.X, bottomY - 4, centerPosition.Z), cratePart.Position)
-end
-
-function Items.EnsureCrateCollectPart(targetCFrame)
-	Items.ClearCrateCollectPart()
-	local part = Instance.new("Part")
-	local platformHeight = 6
-	part.Name = "Part"
-	part.Size = Vector3.new(64, platformHeight, 64)
-	part.Anchored = true
-	part.CanCollide = true
-	part.CanTouch = false
-	part.CanQuery = false
-	part.Transparency = 1
-	part.CFrame = CFrame.new(targetCFrame.Position - Vector3.new(0, (platformHeight * 0.5) + 3, 0))
-	part.Parent = workspace
-	Items.CrateCollectPart = part
-	return part
-end
-
-function Items.MoveUnderMapAfterCrates()
-	Items.ClearCrateCollectPart()
-	local character, root = Wait.ForCharacter(player, 5)
-	if not character or not root then return false end
-	local platform = ensureUnderMapSafetyPlatform()
-	platform.CanCollide = true
-	platform.CanTouch = false
-	platform.CanQuery = false
-	platform.Transparency = 1
-	Anti.HideUnderMapEnabled = true
-	if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(true, false) end
-	local targetCFrame = CFrame.new(root.Position.X, platform.Position.Y + (platform.Size.Y * 0.5) + UNDER_MAP_SAFE_OFFSET, root.Position.Z)
-	Teleport.MoveRoot(root, targetCFrame)
-	Wait.Sleep(0.08, function() return root.Parent ~= nil end)
-	if root and root.Parent then Teleport.MoveRoot(root, targetCFrame) end
-	return true
-end
-
-function Items.GetCrateCollectTargets()
-	Items.ScanCratesNow()
-	local targets = {}
-	local seen = {}
-	for _, crate in ipairs(Items.GetShipmentCrates()) do
-		if crate and crate.Parent and not seen[crate] then
-			seen[crate] = true
-			table.insert(targets, crate)
-		end
-	end
-	for _, crate in ipairs(Items.Crates) do
-		if crate and crate.Parent and not seen[crate] and Items.GetCratePart(crate) then
-			seen[crate] = true
-			table.insert(targets, crate)
-		end
-	end
-	return targets
-end
-
-function Items.CountShipmentCrates()
-	local count = 0
-	for _, crate in ipairs(Items.GetShipmentCrates()) do
-		if crate and crate.Parent and crate:IsDescendantOf(workspace) then count += 1 end
-	end
-	return count
-end
-
-function Items.IsCrateUsedUp(crate)
-	if not crate or not crate.Parent or not crate:IsDescendantOf(workspace) then return true end
-	local now = os.clock()
-	local cached = Items.CrateUsedCache[crate]
-	if cached and now - cached.At < Items.CrateUsedCacheInterval then return cached.Value end
-	local usedUp = false
-	local durability = crate:GetAttribute("Durability") or crate:GetAttribute("Health") or crate:GetAttribute("HP") or crate:GetAttribute("Uses")
-	if type(durability) == "number" and durability <= 0 then usedUp = true end
-	local part = Items.GetCratePart(crate)
-	if not part or not part.Parent or not part:IsDescendantOf(workspace) then return true end
-	if part:GetAttribute("Durability") == 0 or part:GetAttribute("Health") == 0 or part:GetAttribute("HP") == 0 or part:GetAttribute("Uses") == 0 then
-		usedUp = true
-	end
-	if not usedUp and crate:IsA("BasePart") then usedUp = crate.Size.X <= 0 or crate.Size.Y <= 0 or crate.Size.Z <= 0 end
-	if not usedUp then
-		local foundUsablePart = false
-		for _, object in ipairs(crate:GetDescendants()) do
-			if object:IsA("BasePart") and object.Parent and object:IsDescendantOf(workspace)
-				and object.Size.X > 0 and object.Size.Y > 0 and object.Size.Z > 0 then
-				foundUsablePart = true
-				break
-			end
-		end
-		usedUp = not foundUsablePart
-	end
-	Items.CrateUsedCache[crate] = { At = now, Value = usedUp }
-	return usedUp
-end
-
-function Items.GetReadyCrateTarget()
-	local liveCount = 0
-	for _, crate in ipairs(Items.GetCrateCollectTargets()) do
-		if crate and not Items.IsCrateUsedUp(crate) then
-			liveCount += 1
-			if not Items.CrateHasActiveFire(crate) then return crate, liveCount end
-		end
-	end
-	return nil, liveCount
-end
-
-function Items.GetFirstLiveCrateTarget()
-	for _, crate in ipairs(Items.GetCrateCollectTargets()) do
-		if crate and crate.Parent and Items.GetCratePart(crate) then return crate end
-	end
-	return nil
-end
-
-function Items.TeleportUnderCrate(crate)
-	if not crate or not crate.Parent then return false end
-	local character, root = Wait.ForCharacter(player, 5)
-	local part = Items.GetCratePart(crate)
-	if not character or not root or not part then return false end
-	local targetCFrame = Items.GetCrateUnderMapCFrame(crate, part)
-	local platform = Items.EnsureCrateCollectPart(targetCFrame)
-	if not platform or not platform.Parent then return false end
-	Teleport.MoveRoot(root, targetCFrame, part.Position)
-	return true
-end
-
-function Items.CollectSingleCrate(crate, alreadyTeleported)
-	if not crate or not crate.Parent or Items.CrateHasActiveFire(crate) then return false end
-	if not alreadyTeleported and not Items.TeleportUnderCrate(crate) then return false end
-	local startedAt = os.clock()
-	while not Items.IsCrateUsedUp(crate) and Items.CollectCratesBusy do
-		if os.clock() - startedAt > 8 then break end
-		setMovementPaused(true)
-		local part = Items.GetCratePart(crate)
-		if not part then break end
-		if not Items.CrateHasActiveFire(crate) then Items.SlapCrate(part) end
-		task.wait(Items.CollectCratesSlapInterval)
-	end
-	return true
-end
-
-function Items.CollectCrates()
-	if Items.CollectCratesBusy then
-		createNotification("Collect Crates", "Already collecting crates.", "Info")
+		end)
 		return
 	end
-	Items.CollectCratesBusy = true
-	Items.StartCrateWatcher()
-	setMovementPaused(true)
-	task.spawn(function()
-		local deadline = os.clock() + (Items.CollectCratesMaxRuntime or 180)
-		local ok, err = pcall(function()
-			local targets = Items.GetCrateCollectTargets()
-			if #targets == 0 then
-				createNotification("Collect Crates", "No crates found.", "Warning")
-				return
-			end
-			local currentCrate = nil
-			createNotification("Collect Crates", "Collecting " .. tostring(math.max(#targets, Items.CountShipmentCrates())) .. " crate(s).", "Info")
-			local function moveToCrate(crate)
-				if not crate or not crate.Parent or not Items.GetCratePart(crate) then return false end
-				if Items.TeleportUnderCrate(crate) then
-					currentCrate = crate
-					return true
-				end
-				return false
-			end
-			moveToCrate(Items.GetReadyCrateTarget() or Items.GetFirstLiveCrateTarget())
-			while Items.CollectCratesBusy do
-				if os.clock() > deadline then break end
-				setMovementPaused(true)
-				if currentCrate and Items.IsCrateUsedUp(currentCrate) then currentCrate = nil end
-				if not currentCrate then
-					local readyCrate, liveCount = Items.GetReadyCrateTarget()
-					if liveCount <= 0 then break end
-					moveToCrate(readyCrate or Items.GetFirstLiveCrateTarget())
-				elseif not Items.CrateHasActiveFire(currentCrate) then
-					Items.CollectSingleCrate(currentCrate, true)
-					currentCrate = nil
-				else
-					local readyCrate = Items.GetReadyCrateTarget()
-					if readyCrate and readyCrate ~= currentCrate then
-						moveToCrate(readyCrate)
-					else
-						task.wait(0.1)
-					end
-				end
-			end
-			Items.RefreshCrates()
-		end)
-		Items.CollectCratesBusy = false
-		setMovementPaused(false)
-		if ok then
-			Items.MoveUnderMapAfterCrates()
-			createNotification("Collect Crates", "Finished collecting crates.", "Success")
-		else
-			Items.ClearCrateCollectPart()
-			createNotification("Collect Crates", "Stopped: " .. tostring(err), "Error")
-		end
-	end)
-end
-
-function Items.HasLiveCrateTargets()
-	for _, crate in ipairs(Items.GetCrateCollectTargets()) do
-		if crate and not Items.IsCrateUsedUp(crate) then return true end
-	end
-	return false
-end
-
-function Items.TryStartAutoCollectCrates()
-	if not Items.FastCollectCratesEnabled or Items.CollectCratesBusy then return false end
-	local now = os.clock()
-	if now - (Items.AutoCollectCratesLastStart or 0) < Items.AutoCollectCratesStartCooldown then return false end
-	if not Items.HasLiveCrateTargets() then return false end
-	Items.AutoCollectCratesLastStart = now
-	task.delay(0.2, function()
-		if Items.FastCollectCratesEnabled and not Items.CollectCratesBusy then Items.CollectCrates() end
-	end)
-	return true
+	if Items.CrateWatcherRoot == root then return end
+	Items.CrateWatcherRoot = root
+	table.insert(Items.CrateWatcherConnections, root.ChildAdded:Connect(function(object)
+		if object.Name ~= "Crate" then return end
+		task.defer(function() Items.TrackCrate(object) end)
+		task.delay(0.3, function() Items.TrackCrate(object) end)
+	end))
+	table.insert(Items.CrateWatcherConnections, root.ChildRemoved:Connect(function(object)
+		Items.KnownCrates[object] = nil
+		Items.CratePartCache[object] = nil
+		Items.CrateFireCache[object] = nil
+		Items.CrateUsedCache[object] = nil
+		Items.RefreshCrates()
+	end))
+	task.spawn(Items.ScanCratesNow)
 end
 
 function Items.IsActiveCrateFireObject(object)
 	if not object then return false end
-	local objectName = Utility.NormalizeName(object.Name)
+	local objectName = normalizeName(object.Name)
 	if object:IsA("Fire") and object.Enabled ~= false then return true end
 	if object:IsA("ParticleEmitter") and object.Enabled ~= false then
 		return string.find(objectName, "fire") or string.find(objectName, "flame") or string.find(objectName, "burn")
@@ -2159,6 +1822,33 @@ function Items.CrateHasActiveFire(crate)
 	return hasFire
 end
 
+function Items.IsCrateUsedUp(crate)
+	if not crate or not crate.Parent or not crate:IsDescendantOf(workspace) then return true end
+	local now = os.clock()
+	local cached = Items.CrateUsedCache[crate]
+	if cached and now - cached.At < Items.CrateUsedCacheInterval then return cached.Value end
+	local usedUp = false
+	local durability = crate:GetAttribute("Durability") or crate:GetAttribute("Health") or crate:GetAttribute("HP") or crate:GetAttribute("Uses")
+	if type(durability) == "number" and durability <= 0 then usedUp = true end
+	local part = Items.GetCratePart(crate)
+	if not part or not part.Parent then
+		Items.CrateUsedCache[crate] = { At = now, Value = true }
+		return true
+	end
+	if not usedUp then
+		local found = false
+		for _, object in ipairs(crate:GetDescendants()) do
+			if object:IsA("BasePart") and object.Parent and object.Size.X > 0 and object.Size.Y > 0 and object.Size.Z > 0 then
+				found = true
+				break
+			end
+		end
+		usedUp = not found
+	end
+	Items.CrateUsedCache[crate] = { At = now, Value = usedUp }
+	return usedUp
+end
+
 function Items.CanSlapCrate(cratePart)
 	if not cratePart or not cratePart.Parent then return false end
 	local crateRoot = Items.GetCrateRoot(cratePart) or cratePart
@@ -2167,337 +1857,185 @@ end
 
 function Items.SlapCrate(cratePart)
 	if not cratePart or not cratePart.Parent or not Items.CanSlapCrate(cratePart) then return false end
-	if not Net.QueueSlap(cratePart) then return false end
-	local now = os.clock()
-	if now - (Items.LastCrateActivateAt or 0) > 0.15 then
-		Items.LastCrateActivateAt = now
-		local tool = Combat.GetEquippedTool and Combat.GetEquippedTool()
-		if tool then pcall(function() tool:Activate() end) end
-	end
-	return true
+	return Net.QueueSlap(cratePart)
 end
 
-function Items.ScanCratesNow()
-	local shipmentCratesRoot = Items.GetShipmentCratesRoot()
-	if not shipmentCratesRoot then return end
-	for _, object in ipairs(shipmentCratesRoot:GetChildren()) do
-		if object.Name == "Crate" then Items.TrackCrate(object, false) end
+function Items.FindNearestCrate()
+	Items.ScanCratesNow()
+	local root = Net.GetRoot()
+	local nearestCrate, nearestPart, nearestDistance = nil, nil, math.huge
+	for _, crate in ipairs(Items.Crates) do
+		local part = Items.GetCratePart(crate)
+		if part then
+			local distance = root and (root.Position - part.Position).Magnitude or 0
+			if distance < nearestDistance then
+				nearestDistance = distance
+				nearestCrate = crate
+				nearestPart = part
+			end
+		end
 	end
-	Items.RefreshCrates()
+	return nearestCrate, nearestPart
 end
 
-function Items.ClearCrateWatcher()
-	for _, connection in ipairs(Items.CrateWatcherConnections) do
-		pcall(function() connection:Disconnect() end)
-	end
-	table.clear(Items.CrateWatcherConnections)
-	table.clear(Items.Crates)
-	table.clear(Items.KnownCrates)
-	table.clear(Items.CratePartCache)
-	table.clear(Items.CrateFireCache)
-	table.clear(Items.CrateUsedCache)
-	Items.CrateWatcherStarted = false
-	Items.CrateWatcherRoot = nil
-	Items.CrateWatcherStarting = false
+function Items.TeleportToCrate()
+	if not Teleport.CanTeleport(Items.TeleportDebounce) then return end
+	local character, root = Net.WaitForStable(0.5)
+	if not character or not root then return end
+	local _, part = Items.FindNearestCrate()
+	if not part then return end
+	Net.Teleport(root, CFrame.new(part.Position + Vector3.new(0, (part.Size.Y / 2) + 4, 0)))
+	Teleport.AddStrike()
+	Teleport.StartFBlock()
 end
 
-function Items.StartCrateWatcher()
-	if Items.CrateWatcherStarted or Items.CrateWatcherStarting then return end
-	Items.CrateWatcherStarting = true
-	local root = Items.GetShipmentCratesRoot()
-	if not root then
-		task.spawn(function()
-			for _ = 1, 300 do
-				task.wait(1)
-				root = Items.GetShipmentCratesRoot()
-				if root then
-					Items.CrateWatcherStarting = false
-					Items.StartCrateWatcher()
-					return
+function Items.ClearCrateCollectPart()
+	if Items.CrateCollectPart then
+		pcall(function() Items.CrateCollectPart:Destroy() end)
+		Items.CrateCollectPart = nil
+	end
+end
+
+function Items.GetCrateUnderMapCFrame(cratePart)
+	local center = cratePart.Position
+	local bottomY = cratePart.Position.Y - (cratePart.Size.Y / 2)
+	return CFrame.new(Vector3.new(center.X, bottomY - 4, center.Z), cratePart.Position)
+end
+
+function Items.EnsureCrateCollectPart(targetCFrame)
+	local part = Items.CrateCollectPart
+	if not part or not part.Parent then
+		part = Instance.new("Part")
+		part.Name = "Part"
+		part.Size = Vector3.new(64, 6, 64)
+		part.Anchored = true
+		part.CanCollide = true
+		part.CanTouch = false
+		part.CanQuery = false
+		part.Transparency = 1
+		part.Parent = workspace
+		Items.CrateCollectPart = part
+	end
+	part.CFrame = CFrame.new(targetCFrame.Position - Vector3.new(0, 6, 0))
+	return part
+end
+
+function Items.TeleportUnderCrate(crate)
+	if not crate or not crate.Parent then return false end
+	local character, root = Net.WaitForStable(0.4)
+	if not character or not root then return false end
+	local part = Items.GetCratePart(crate)
+	if not part then return false end
+	local targetCFrame = Items.GetCrateUnderMapCFrame(part)
+	if not Items.EnsureCrateCollectPart(targetCFrame) then return false end
+	return Net.Teleport(root, targetCFrame, part.Position)
+end
+
+function Items.GetCrateCollectTargets()
+	Items.ScanCratesNow()
+	local targets, seen = {}, {}
+	for _, crate in ipairs(Items.GetShipmentCrates()) do
+		if crate and crate.Parent and not seen[crate] then
+			seen[crate] = true
+			table.insert(targets, crate)
+		end
+	end
+	for _, crate in ipairs(Items.Crates) do
+		if crate and crate.Parent and not seen[crate] and Items.GetCratePart(crate) then
+			seen[crate] = true
+			table.insert(targets, crate)
+		end
+	end
+	return targets
+end
+
+function Items.CollectSingleCrate(crate)
+	local startedAt = os.clock()
+	while not Items.IsCrateUsedUp(crate) and Items.CollectCratesBusy do
+		if os.clock() - startedAt > 8 then break end
+		local part = Items.GetCratePart(crate)
+		if not part then break end
+		if not Items.CrateHasActiveFire(crate) then Items.SlapCrate(part) end
+		task.wait(Items.CollectCratesSlapInterval)
+	end
+end
+
+function Items.CollectCrates()
+	if Items.CollectCratesBusy then
+		createNotification("Collect Crates", "Already collecting.", "Info")
+		return
+	end
+	Items.CollectCratesBusy = true
+	Items.StartCrateWatcher()
+	setMovementPaused(true)
+	task.spawn(function()
+		local deadline = os.clock() + Items.CollectCratesMaxRuntime
+		local ok, err = pcall(function()
+			local targets = Items.GetCrateCollectTargets()
+			if #targets == 0 then
+				createNotification("Collect Crates", "No crates found.", "Warning")
+				return
+			end
+			createNotification("Collect Crates", "Collecting " .. tostring(#targets) .. " crate(s).", "Info")
+			local current = nil
+			local function moveTo(crate)
+				if not crate or not crate.Parent or not Items.GetCratePart(crate) then return false end
+				if Items.TeleportUnderCrate(crate) then
+					current = crate
+					return true
+				end
+				return false
+			end
+			for _, crate in ipairs(targets) do
+				if not Items.CollectCratesBusy or os.clock() > deadline then break end
+				if crate and crate.Parent and not Items.IsCrateUsedUp(crate) then
+					setMovementPaused(true)
+					if moveTo(crate) then
+						while Items.CrateHasActiveFire(crate) and Items.CollectCratesBusy and os.clock() < deadline do
+							task.wait(0.12)
+						end
+						Items.CollectSingleCrate(crate)
+					end
 				end
 			end
-			Items.CrateWatcherStarting = false
-			print("[OP Slap Royale] Crate watcher could not find Shipments.Crates.")
 		end)
-		return
-	end
-	if Items.CrateWatcherRoot == root then
-		Items.CrateWatcherStarting = false
-		return
-	end
-	Items.CrateWatcherRoot = root
-	Items.CrateWatcherStarted = true
-	Items.CrateWatcherStarting = false
-	local function trackShipmentCrate(object, notify)
-		if not object or object.Name ~= "Crate" then return end
-		task.defer(function() Items.TrackCrate(object, notify) end)
-		task.delay(0.25, function() Items.TrackCrate(object, notify) end)
-		task.delay(1, function() Items.TrackCrate(object, false) end)
-	end
-	table.insert(Items.CrateWatcherConnections, root.ChildAdded:Connect(function(object) trackShipmentCrate(object, true) end))
-	table.insert(Items.CrateWatcherConnections, root.ChildRemoved:Connect(function(object)
-		Items.KnownCrates[object] = nil
-		Items.CratePartCache[object] = nil
-		Items.CrateFireCache[object] = nil
-		Items.CrateUsedCache[object] = nil
-		Items.RefreshCrates()
-	end))
-	task.spawn(function()
-		Items.CrateWatcherBooting = true
-		Items.ScanCratesNow()
-		Items.CrateWatcherBooting = false
-		Items.RefreshCrates()
-	end)
-end
-
-task.defer(Items.StartCrateWatcher)
-
-ContextActionService:BindActionAtPriority("BlockFAfterTeleport", function(_, inputState)
-	if inputState == Enum.UserInputState.Begin and os.clock() < Teleport.BlockFUntil then
-		Teleport.ShowFBlockedWarning()
-		return Enum.ContextActionResult.Sink
-	end
-	return Enum.ContextActionResult.Pass
-end, false, 3000, Enum.KeyCode.F)
-
-local normalizeName = Utility.NormalizeName
-
-function Main.GetCodeGoBarn()
-	Teleport.ToLocation("Bunker", Main.CodeSearchOrigin, true)
-	Notify.Show("Code", "Searching...", "Info", nil, 2.2, true)
-	task.spawn(function()
-		local code = Wait.For(function()
-			local found = Main.GetPuzzleCode()
-			return found ~= "" and found
-		end, 3) or ""
-		Notify.Show("Code Found", code ~= "" and code or "No code found.", code ~= "" and "Success" or "Info", nil, 4, true)
-		if code ~= "" then
-			Wait.Sleep(0.2)
-			if Main.EnterBarnKeypadCode(code) then
-				Notify.Show("Barn Keypad", "Entered and submitted " .. code .. ".", "Success", nil, 3.5, true)
-			else
-				Notify.Show("Barn Keypad", "Found code, but could not press every keypad button.", "Warning", nil, 4, true)
-			end
+		Items.CollectCratesBusy = false
+		setMovementPaused(false)
+		if ok then
+			Items.MoveUnderMapAfterCrates()
+			createNotification("Collect Crates", "Finished.", "Success")
+		else
+			Items.ClearCrateCollectPart()
+			createNotification("Collect Crates", "Stopped: " .. tostring(err), "Error")
 		end
 	end)
 end
 
-local itemNames = {
-	"Apple", "Bandage", "Boba", "Bomb", "Bull's Essence", "Cube of Ice", "First Aid Kit",
-	"Forcefield Crystal", "Frog Potion", "Gravitation Shard", "Healing Potion", "Lightning Potion",
-	"Potion of Strength", "Speed Potion", "Sphere of Fury", "Tomahawk", "True Power", "Bombs"
-}
-
-local autoCollectPriority = {
-	"True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion",
-	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion"
-}
-
-local function matchesItem(toolName, itemList)
-	if not toolName or not itemList then return false end
-	local normalized = normalizeName(toolName)
-	for _, itemName in ipairs(itemList) do
-		if normalized == normalizeName(itemName) then return true end
-	end
-	return false
+function Items.MoveUnderMapAfterCrates()
+	Items.ClearCrateCollectPart()
+	local character, root = Wait.ForCharacter(5)
+	if not character or not root then return false end
+	local platform = ensureUnderMapPlatform()
+	platform.CanCollide = true
+	Anti.HideUnderMapEnabled = true
+	if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(true, false) end
+	local target = CFrame.new(root.Position.X, platform.Position.Y + (platform.Size.Y * 0.5) + UNDER_MAP_OFFSET, root.Position.Z)
+	Net.Teleport(root, target)
+	return true
 end
 
-local function getItemDisplayName(object) return object.Name end
-
-function getStrictItemMatchObject(object, wantedName)
-	local current = object
-	while current and current ~= workspace do
-		if strictItemNameMatches(current.Name, wantedName) then return current end
-		current = current.Parent
-	end
-	return nil
-end
-
-local function itemNameMatches(object, wantedName) return getStrictItemMatchObject(object, wantedName) ~= nil end
-
-local visitedCollectPositions = {}
-local ignoredCollectTargets = {}
-local ignoredCollectPositions = {}
-local AUTO_COLLECT_POSITION_RADIUS = 7
-
-local function isItemMarkedGone(object)
-	if not object then return true end
-	local now = os.clock()
-	if ignoredCollectTargets[object] and ignoredCollectTargets[object] > now then return true end
-	local current = object
-	while current and current ~= workspace do
-		if ignoredCollectTargets[current] and ignoredCollectTargets[current] > now then return true end
-		current = current.Parent
-	end
-	return object:GetAttribute("Collected") == true or object:GetAttribute("PickedUp") == true
-		or object:GetAttribute("Available") == false or object:GetAttribute("Enabled") == false
-end
-
+--==================================================================
+-- Auto pickup
+--==================================================================
 local function getLiveItemPart(object)
-	if not object or not object.Parent or not object:IsDescendantOf(workspace) or isItemMarkedGone(object) then return nil end
+	if not object or not object.Parent or not object:IsDescendantOf(workspace) then return nil end
 	local part = object:IsA("BasePart") and object or object:FindFirstChildWhichIsA("BasePart", true)
-	if not part or not part.Parent or not part:IsDescendantOf(workspace) then return nil end
+	if not part or not part.Parent then return nil end
 	if part.Transparency >= 0.95 or part.Size.X <= 0 or part.Size.Y <= 0 or part.Size.Z <= 0 then return nil end
 	local characterModel = part:FindFirstAncestorOfClass("Model")
 	if characterModel and Players:GetPlayerFromCharacter(characterModel) then return nil end
 	return part
 end
-
-local function isVisitedCollectPosition(position)
-	local now = os.clock()
-	for index = #ignoredCollectPositions, 1, -1 do
-		local entry = ignoredCollectPositions[index]
-		if not entry or entry.Until <= now then
-			table.remove(ignoredCollectPositions, index)
-		elseif (entry.Position - position).Magnitude <= AUTO_COLLECT_POSITION_RADIUS * 1.75 then
-			return true
-		end
-	end
-	for _, visitedPosition in ipairs(visitedCollectPositions) do
-		if (visitedPosition - position).Magnitude <= AUTO_COLLECT_POSITION_RADIUS then return true end
-	end
-	return false
-end
-
-local function markVisitedCollectPosition(position) table.insert(visitedCollectPositions, position) end
-
-local collectibleSearchPoolCache = {}
-local collectibleSearchPoolCacheAt = 0
-local COLLECTIBLE_POOL_CACHE_TIME = 0.05
-
-local function invalidateCollectibleSearchPool()
-	collectibleSearchPoolCache = {}
-	collectibleSearchPoolCacheAt = 0
-	Items.SearchCacheDirty = true
-end
-
-local function ignoreCollectedTarget(itemObject, itemPart, itemPosition)
-	local ignoreUntil = os.clock() + 8
-	if itemObject then ignoredCollectTargets[itemObject] = ignoreUntil end
-	if itemPart then ignoredCollectTargets[itemPart] = ignoreUntil end
-	if itemPosition then
-		table.insert(ignoredCollectPositions, { Position = itemPosition, Until = ignoreUntil })
-		markVisitedCollectPosition(itemPosition)
-	elseif itemPart then
-		table.insert(ignoredCollectPositions, { Position = itemPart.Position, Until = ignoreUntil })
-		markVisitedCollectPosition(itemPart.Position)
-	end
-	invalidateCollectibleSearchPool()
-end
-
-local function getCollectibleSearchPool()
-	local now = os.clock()
-	if now - collectibleSearchPoolCacheAt <= COLLECTIBLE_POOL_CACHE_TIME then return collectibleSearchPoolCache end
-	collectibleSearchPoolCache = Items.GetSearchDescendants()
-	collectibleSearchPoolCacheAt = now
-	return collectibleSearchPoolCache
-end
-
-local primaryCollectOrder
-
-function getFullCollectibleSearchPool() return Items.GetSearchChildren() end
-
-primaryCollectOrder = autoCollectPriority
-
-Items.PermanentCollectStopOrder = { "True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion" }
-
-local secondaryCollectOrder = {
-	"Sphere of Fury", "Tomahawk", "Gravitation Shard", "Healing Potion", "First Aid Kit",
-	"Cube of Ice", "Bomb", "Bombs", "Bandage", "Apple", "Forcefield Crystal", "Lightning Potion"
-}
-
-local pinnedItemOrder = primaryCollectOrder
-local PINNED_COLLECTION_SWITCH_PERCENT = 1
-local searchAllItemsUnlocked = false
-local pinnedItemsEverSeen = false
-
-local function setItemSearchTargets(itemList)
-	Items.SearchNameLookup = {}
-	for _, itemName in ipairs(itemList) do
-		Items.SearchNameLookup[normalizeName(itemName)] = true
-		local aliases = itemNameAliases[itemName]
-		if aliases then
-			for _, alias in ipairs(aliases) do Items.SearchNameLookup[normalizeName(alias)] = true end
-		end
-	end
-	Items.SearchCache = {}
-	Items.LastSearchCacheAt = 0
-	Items.SearchCacheDirty = true
-	Items.RebuildSearchCache()
-end
-
-local function getPinnedCollectionProgress()
-	local totalPinned = 0
-	local leftPinned = 0
-	for _, itemName in ipairs(pinnedItemOrder) do
-		local leftCount = 0
-		local totalCount = 0
-		for _, object in ipairs(getCollectibleSearchPool()) do
-			if itemNameMatches(object, itemName) then
-				totalCount += 1
-				if getLiveItemPart(object) then leftCount += 1 end
-			end
-		end
-		if totalCount > 0 then pinnedItemsEverSeen = true end
-		totalPinned += totalCount
-		leftPinned += leftCount
-	end
-	if totalPinned <= 0 then
-		if Items.SearchCacheBusy and Items.LastSearchCacheAt == 0 then return 0 end
-		return 1
-	end
-	return (totalPinned - leftPinned) / totalPinned
-end
-
-local function updateItemSearchMode()
-	if searchAllItemsUnlocked then return end
-	if getPinnedCollectionProgress() >= PINNED_COLLECTION_SWITCH_PERCENT then
-		searchAllItemsUnlocked = true
-		setItemSearchTargets(itemNames)
-		createNotification("Items", "Most priority items collected. Searching all items now.", "Success")
-	end
-end
-
-setItemSearchTargets(itemNames)
-
-local function findLiveItemByName(wantedName, allowVisited)
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not root then return nil, nil, nil, nil, nil end
-	local closestObject, closestPart, closestDistance = nil, nil, math.huge
-	for _, object in ipairs(getCollectibleSearchPool()) do
-		if itemNameMatches(object, wantedName) then
-			local part = getLiveItemPart(object)
-			if part and (allowVisited or not isVisitedCollectPosition(part.Position)) then
-				local distance = (root.Position - part.Position).Magnitude
-				if distance < closestDistance then
-					closestDistance = distance
-					closestObject = object
-					closestPart = part
-				end
-			end
-		end
-	end
-	if closestObject and closestPart then
-		return wantedName, closestPart.CFrame, closestPart.Position, closestObject, closestPart
-	end
-	return nil, nil, nil, nil, nil
-end
-
-local function findNextCollectTarget()
-	local collectOrder = primaryCollectOrder
-	for _, wantedName in ipairs(collectOrder) do
-		local itemName, _, _, itemObject, itemPart = findLiveItemByName(wantedName)
-		if itemName and itemObject and itemPart then return itemName, itemPart.CFrame, itemPart.Position, itemObject, itemPart end
-	end
-	for _, wantedName in ipairs(collectOrder) do
-		local itemName, _, _, itemObject, itemPart = findLiveItemByName(wantedName, true)
-		if itemName and itemObject and itemPart then return itemName, itemPart.CFrame, itemPart.Position, itemObject, itemPart end
-	end
-	return nil, nil, nil, nil, nil
-end
-
-local function isItemScanLoading() return Items.SearchCacheBusy or Items.LastSearchCacheAt == 0 end
 
 local function isSameItemStillThere(itemObject, itemPart, wantedName)
 	if not itemObject or not itemPart or not itemObject.Parent or not itemPart.Parent then return false end
@@ -2515,79 +2053,14 @@ local function isSameItemStillThere(itemObject, itemPart, wantedName)
 	return true
 end
 
-local pressF
-
-function pressF(skipPickupLock)
-	local VirtualInputManager = game:GetService("VirtualInputManager")
-	local pressed = false
-	if not skipPickupLock and Items.IsPickupInputLocked() then return false end
-	pcall(function()
-		local deadline = os.clock() + 12
-		while not skipPickupLock and os.clock() < (Teleport.BlockFUntil or 0) and os.clock() < deadline do
-			if Items.EarlyBusFBlockActive == true or Items.BusLandingFBlockActive == true then return end
-			task.wait(0.03)
-		end
-		if not skipPickupLock and Items.IsPickupInputLocked() then return end
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-		task.wait(0.05)
-		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
-		pressed = true
-	end)
-	return pressed
-end
-
-function Items.IsPickupInputLocked()
-	return os.clock() < (Teleport.BlockFUntil or 0)
-		or Items.EarlyBusFBlockActive == true or Items.BusLandingFBlockActive == true
-end
-
-function Items.GetAutoPickupRoot()
-	local character = player.Character
-	return character and character:FindFirstChild("HumanoidRootPart")
-end
-
-function Items.FindAutoPickupItemFromPart(touchedPart)
-	if not touchedPart or not touchedPart.Parent then return nil end
-	for _, object in ipairs(getCollectibleSearchPool()) do
-		local itemPart = getLiveItemPart(object)
-		if itemPart and (touchedPart == itemPart or touchedPart:IsDescendantOf(object) or itemPart:IsDescendantOf(touchedPart)) then
-			for _, itemName in ipairs(itemNames) do
-				if itemNameMatches(object, itemName) then return object, itemPart, itemName end
-			end
-		end
-	end
-	return nil
-end
-
 function Items.IsPartInsideAutoPickupZone(itemPart, root)
 	if not itemPart or not itemPart.Parent or not root then return false end
 	local localPosition = root.CFrame:PointToObjectSpace(itemPart.Position)
-	local halfItemSize = itemPart.Size * 0.5
-	local halfZoneSize = 15
-	return math.abs(localPosition.X) <= halfZoneSize + halfItemSize.X
-		and math.abs(localPosition.Y) <= halfZoneSize + halfItemSize.Y
-		and math.abs(localPosition.Z) <= halfZoneSize + halfItemSize.Z
-end
-
-function Items.TrackAutoPickupItem(itemObject, itemPart, itemName)
-	if not itemObject or not itemPart or not itemName then return end
-	Items.AutoPickupTouching[itemObject] = { Object = itemObject, Part = itemPart, Name = itemName }
-end
-
-function Items.ScanAutoPickupItems()
-	local root = Items.GetAutoPickupRoot()
-	if not root then return end
-	for _, object in ipairs(getCollectibleSearchPool()) do
-		local itemPart = getLiveItemPart(object)
-		if itemPart and Items.IsPartInsideAutoPickupZone(itemPart, root) then
-			for _, itemName in ipairs(itemNames) do
-				if itemNameMatches(object, itemName) then
-					Items.TrackAutoPickupItem(object, itemPart, itemName)
-					break
-				end
-			end
-		end
-	end
+	local halfItem = itemPart.Size * 0.5
+	local halfZone = 15
+	return math.abs(localPosition.X) <= halfZone + halfItem.X
+		and math.abs(localPosition.Y) <= halfZone + halfItem.Y
+		and math.abs(localPosition.Z) <= halfZone + halfItem.Z
 end
 
 function Items.ClearAutoPickupPart()
@@ -2595,9 +2068,9 @@ function Items.ClearAutoPickupPart()
 		Items.AutoPickupFollowConnection:Disconnect()
 		Items.AutoPickupFollowConnection = nil
 	end
-	if Items.AutoPickupTouchedConnection then
-		Items.AutoPickupTouchedConnection:Disconnect()
-		Items.AutoPickupTouchedConnection = nil
+	if Items.AutoPickupTouchConnection then
+		Items.AutoPickupTouchConnection:Disconnect()
+		Items.AutoPickupTouchConnection = nil
 	end
 	if Items.AutoPickupTouchEndedConnection then
 		Items.AutoPickupTouchEndedConnection:Disconnect()
@@ -2611,97 +2084,119 @@ function Items.ClearAutoPickupPart()
 end
 
 function Items.EnsureAutoPickupPart()
-	local root = Items.GetAutoPickupRoot()
+	local root = Net.GetRoot()
 	if not root then
 		Items.ClearAutoPickupPart()
 		return nil
 	end
 	if Items.AutoPickupPart and Items.AutoPickupPart.Parent then return Items.AutoPickupPart end
-	local pickupPart = Instance.new("Part")
-	pickupPart.Name = "Part"
-	pickupPart.Size = Vector3.new(30, 30, 30)
-	pickupPart.Transparency = 1
-	pickupPart.Anchored = true
-	pickupPart.CanCollide = false
-	pickupPart.CanQuery = false
-	pickupPart.CanTouch = true
-	pickupPart.CFrame = root.CFrame
-	pickupPart.Parent = workspace
-	Items.AutoPickupPart = pickupPart
-	Items.AutoPickupTouchedConnection = pickupPart.Touched:Connect(function(hit)
-		Items.TrackAutoPickupItem(Items.FindAutoPickupItemFromPart(hit))
-	end)
-	Items.AutoPickupTouchEndedConnection = pickupPart.TouchEnded:Connect(function(hit)
-		local itemObject = Items.FindAutoPickupItemFromPart(hit)
-		if itemObject then Items.AutoPickupTouching[itemObject] = nil end
-	end)
-	Items.AutoPickupFollowConnection = RunService.Heartbeat:Connect(function()
-		local now = os.clock()
-		if now - (Items.LastAutoPickupFollowAt or 0) < (Items.AutoPickupFollowInterval or 0.05) then return end
-		Items.LastAutoPickupFollowAt = now
-		local currentRoot = Items.GetAutoPickupRoot()
-		if currentRoot and pickupPart.Parent then pickupPart.CFrame = currentRoot.CFrame end
-	end)
-	return pickupPart
-end
-
-function Items.StartAutoPickupThread()
-	if Items.AutoPickupThread then return end
-	Items.AutoPickupThread = task.spawn(function()
-		while Items.AutoPickupEnabled do
-			Items.EnsureAutoPickupPart()
-			Items.ScanAutoPickupItems()
-			local root = Items.GetAutoPickupRoot()
-			local shouldPressPickup = false
-			for itemObject, entry in pairs(Items.AutoPickupTouching) do
-				local itemPart = getLiveItemPart(itemObject)
-				if not root or not itemPart or not isSameItemStillThere(itemObject, itemPart, entry.Name)
-					or not Items.IsPartInsideAutoPickupZone(itemPart, root) then
-					Items.AutoPickupTouching[itemObject] = nil
-				else
-					shouldPressPickup = true
-					entry.Part = itemPart
-					if not Items.IsPickupInputLocked() then
-						pcall(function() ProximityPromptService.Enabled = true end)
+	local part = Instance.new("Part")
+	part.Name = "Part"
+	part.Size = Vector3.new(30, 30, 30)
+	part.Transparency = 1
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = true
+	part.CFrame = root.CFrame
+	part.Parent = workspace
+	Items.AutoPickupPart = part
+	Items.AutoPickupTouchConnection = part.Touched:Connect(function(hit)
+		for _, object in ipairs(Items.GetSearchDescendants()) do
+			local itemPart = getLiveItemPart(object)
+			if itemPart and (hit == itemPart or hit:IsDescendantOf(object) or itemPart:IsDescendantOf(hit)) then
+				for _, itemName in ipairs(itemNames) do
+					if itemNameMatches(object, itemName) then
+						Items.AutoPickupTouching[object] = { Object = object, Part = itemPart, Name = itemName }
+						return
 					end
-					if isTouchDevice then Items.UsePickupInput(itemObject, itemPart) end
 				end
 			end
-			if shouldPressPickup and not isTouchDevice then Items.UsePickupInput(nil, nil) end
-			task.wait(Items.AutoPickupScanInterval or 0.25)
 		end
-		Items.AutoPickupThread = nil
 	end)
+	Items.AutoPickupTouchEndedConnection = part.TouchEnded:Connect(function(hit)
+		for object in pairs(Items.AutoPickupTouching) do
+			local itemPart = getLiveItemPart(object)
+			if not itemPart or hit == itemPart or hit:IsDescendantOf(object) then
+				Items.AutoPickupTouching[object] = nil
+			end
+		end
+	end)
+	Items.AutoPickupFollowConnection = RunService.Heartbeat:Connect(function()
+		local current = Net.GetRoot()
+		if current and part.Parent then part.CFrame = current.CFrame end
+	end)
+	return part
+end
+
+function Items.AutoPickupTick()
+	if not Items.AutoPickupEnabled then return end
+	Items.EnsureAutoPickupPart()
+	local root = Net.GetRoot()
+	if not root then return end
+	local anyInRange = false
+	for object, entry in pairs(Items.AutoPickupTouching) do
+		local itemPart = getLiveItemPart(object)
+		if not itemPart or not isSameItemStillThere(object, itemPart, entry.Name) or not Items.IsPartInsideAutoPickupZone(itemPart, root) then
+			Items.AutoPickupTouching[object] = nil
+		else
+			anyInRange = true
+			entry.Part = itemPart
+			if isTouchDevice then Pickup.Press(false) end
+		end
+	end
+	if anyInRange and not isTouchDevice then Pickup.Press(false) end
 end
 
 function Items.SetAutoPickup(state, silent)
 	Items.AutoPickupEnabled = state == true
 	if Items.AutoPickupEnabled then
 		Items.EnsureAutoPickupPart()
-		Items.StartAutoPickupThread()
+		if not Ticker.Has("autopickup") then Ticker.Add("autopickup", 0.2, Items.AutoPickupTick) end
 		if not silent then createNotification("Auto pick up", "Auto pick up enabled.", "Success") end
 	else
+		Ticker.Remove("autopickup")
 		Items.ClearAutoPickupPart()
 		if not silent then createNotification("Auto pick up", "Auto pick up disabled.") end
 	end
 end
 
-function Items.UsePickupInput(itemObject, itemPart, skipPickupLock)
-	if not skipPickupLock and Items.IsPickupInputLocked() then return false end
-	return pressF(skipPickupLock) == true
+--==================================================================
+-- Pickup burst (single state, no per-item threads)
+--==================================================================
+function Items.StartBurst(itemObject, itemPart, itemName, duration)
+	Items.Burst = { Until = os.clock() + (duration or 1.2), Object = itemObject, Part = itemPart, Name = itemName }
 end
+
+function Items.BurstTick()
+	local burst = Items.Burst
+	if burst.Until <= 0 then return end
+	if os.clock() >= burst.Until then
+		burst.Until = 0
+		return
+	end
+	if not isSameItemStillThere(burst.Object, burst.Part, burst.Name) then
+		burst.Until = 0
+		return
+	end
+	Pickup.Press(false)
+end
+
+--==================================================================
+-- Priority collect
+--==================================================================
+Items.PermanentCollectStopOrder = { "True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion" }
+Items.PriorityCollectRestoreAutoPermanent = { Auto = false, Early = false }
 
 local autoPermanentEnabled = false
 local autoPermanentToggle = nil
 local autoPermanentThread = nil
-local autoPermanentSeenAt = {}
 local lastAutoPermanentUseAt = 0
-local AUTO_PERMANENT_USE_DEBOUNCE = 0.05
-local AUTO_PERMANENT_SCAN_INTERVAL = 0.05
+local AUTO_PERMANENT_USE_DEBOUNCE = 0.06
 local runAutoUsePermanentItems = nil
 local toolUseBusy = false
 local lastToolUseAt = 0
-local TOOL_USE_SPACING = 0.35
+local TOOL_USE_SPACING = 0.32
 local autoSortEnabled = false
 local autoSortBusy = false
 local autoSortQueued = false
@@ -2709,311 +2204,296 @@ local autoSortSuppressUntil = 0
 local autoSortKnownTools = {}
 local autoSortConnections = {}
 
-local function setAutoPermanentItems(state, silent)
-	if state == true and (Items.AutoCollectEnabled or Items.EarlyAutoCollectEnabled) then
-		autoPermanentEnabled = false
-		autoPermanentSeenAt = {}
-		lastAutoPermanentUseAt = 0
-		if autoPermanentToggle and autoPermanentToggle.Set then autoPermanentToggle.Set(false, false) end
-		if not silent then createNotification("Auto Use", "Auto Use Permanent Items stays off while collecting.", "Info") end
-		return
+local visitedPositions = {}
+local ignoredTargets = {}
+local AUTO_COLLECT_POSITION_RADIUS = 7
+
+local function isItemMarkedGone(object)
+	if not object then return true end
+	local now = os.clock()
+	if ignoredTargets[object] and ignoredTargets[object] > now then return true end
+	local current = object
+	while current and current ~= workspace do
+		if ignoredTargets[current] and ignoredTargets[current] > now then return true end
+		current = current.Parent
 	end
-	autoPermanentEnabled = state == true
-	if autoPermanentEnabled then
-		autoPermanentSeenAt = {}
-		lastAutoPermanentUseAt = 0
-		if not silent then createNotification("Auto Use", "Auto Use Permanent Items enabled.", "Success") end
-		if not autoPermanentThread and runAutoUsePermanentItems then
-			autoPermanentThread = task.spawn(function()
-				runAutoUsePermanentItems()
-				autoPermanentThread = nil
-			end)
+	return object:GetAttribute("Collected") == true or object:GetAttribute("PickedUp") == true
+		or object:GetAttribute("Available") == false or object:GetAttribute("Enabled") == false
+end
+
+local function isVisitedPosition(position)
+	for _, visited in ipairs(visitedPositions) do
+		if (visited - position).Magnitude <= AUTO_COLLECT_POSITION_RADIUS then return true end
+	end
+	return false
+end
+
+local function ignoreTarget(itemObject, itemPart, itemPosition)
+	local untilTime = os.clock() + 8
+	if itemObject then ignoredTargets[itemObject] = untilTime end
+	if itemPart then ignoredTargets[itemPart] = untilTime end
+	local position = itemPosition or (itemPart and itemPart.Position)
+	if position then table.insert(visitedPositions, position) end
+	Items.SearchCacheDirty = true
+end
+
+local searchPoolCache, searchPoolCacheAt = {}, 0
+local function getCollectibleSearchPool()
+	if os.clock() - searchPoolCacheAt <= 0.06 then return searchPoolCache end
+	searchPoolCache = Items.GetSearchDescendants()
+	searchPoolCacheAt = os.clock()
+	return searchPoolCache
+end
+
+local primaryCollectOrder = autoCollectPriority
+local pinnedItemOrder = primaryCollectOrder
+local searchAllItemsUnlocked = false
+
+local function setItemSearchTargets(itemList)
+	Items.SearchNameLookup = {}
+	for _, itemName in ipairs(itemList) do
+		Items.SearchNameLookup[normalizeName(itemName)] = true
+		local aliases = itemNameAliases[itemName]
+		if aliases then
+			for _, alias in ipairs(aliases) do Items.SearchNameLookup[normalizeName(alias)] = true end
 		end
-	elseif not silent then
-		createNotification("Auto Use", "Auto Use Permanent Items disabled.")
 	end
+	Items.SearchCache = {}
+	Items.LastSearchCacheAt = 0
+	Items.SearchCacheDirty = true
+	Items.RebuildSearchCache()
 end
 
-function Items.ForceAutoPermanentItemsOff()
-	autoPermanentEnabled = false
-	autoPermanentSeenAt = {}
-	lastAutoPermanentUseAt = 0
-	if autoPermanentToggle and autoPermanentToggle.Set then autoPermanentToggle.Set(false, false) end
-	task.defer(function()
-		if autoPermanentToggle and autoPermanentToggle.Set then autoPermanentToggle.Set(false, false) end
-	end)
-	task.delay(0.35, function()
-		if Items.AutoCollectEnabled or Items.EarlyAutoCollectEnabled then
-			autoPermanentEnabled = false
-			if autoPermanentToggle and autoPermanentToggle.Set then autoPermanentToggle.Set(false, false) end
+local function getPinnedCollectionProgress()
+	local totalPinned, leftPinned = 0, 0
+	for _, itemName in ipairs(pinnedItemOrder) do
+		local total, left = 0, 0
+		for _, object in ipairs(getCollectibleSearchPool()) do
+			if itemNameMatches(object, itemName) then
+				total += 1
+				if getLiveItemPart(object) then left += 1 end
+			end
 		end
-	end)
+		totalPinned += total
+		leftPinned += left
+	end
+	if totalPinned <= 0 then return 1 end
+	return (totalPinned - leftPinned) / totalPinned
 end
 
-function Items.DisableEarlyAutoCollectConflicts(mode, silent)
-	mode = mode == "Early" and "Early" or "Auto"
-	Items.EarlyAutoCollectRestoreAutoPickup = false
-	local wasAutoPermanentEnabled = autoPermanentEnabled == true
-		or (autoPermanentToggle and autoPermanentToggle.Get and autoPermanentToggle.Get() == true)
-	Items.PriorityCollectRestoreAutoPermanent[mode] = false
-	Items.EarlyAutoCollectRestoreAutoPermanent = false
-	Items.ForceAutoPermanentItemsOff()
-	if wasAutoPermanentEnabled and not silent then
-		createNotification(Items.GetPriorityCollectTitle(mode), "Auto Use Permanent Items disabled.", "Info")
+function Items.UpdateItemSearchMode()
+	if searchAllItemsUnlocked then return end
+	if getPinnedCollectionProgress() >= 1 then
+		searchAllItemsUnlocked = true
+		setItemSearchTargets(itemNames)
+		createNotification("Items", "Priority items done. Searching all items.", "Success")
 	end
 end
 
-function Items.RestoreEarlyAutoCollectConflicts(mode, silent)
-	mode = mode == "Early" and "Early" or "Auto"
-	Items.EarlyAutoCollectRestoreAutoPickup = false
-	Items.PriorityCollectRestoreAutoPermanent[mode] = false
-	Items.EarlyAutoCollectRestoreAutoPermanent = false
-end
+setItemSearchTargets(itemNames)
 
-function Items.IsPriorityCollectEnabled(mode)
-	if mode == "Auto" then return Items.AutoCollectEnabled == true end
-	return Items.EarlyAutoCollectEnabled == true
-end
-
-function Items.SetPriorityCollectEnabled(mode, state)
-	if mode == "Auto" then
-		Items.AutoCollectEnabled = state == true
-	else
-		Items.EarlyAutoCollectEnabled = state == true
-	end
-end
-
-function Items.GetPriorityCollectTitle(mode)
-	return mode == "Auto" and "Auto collect" or "Early Auto Collect"
-end
-
-function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName, duration)
-	local stopAt = os.clock() + duration
-	task.spawn(function()
-		while Items.IsPriorityCollectEnabled(mode) and os.clock() < stopAt and isSameItemStillThere(itemObject, itemPart, itemName) do
-			if mode ~= "Auto" and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) then break end
-			Items.UsePickupInput(itemObject, itemPart)
-			task.wait(0.08)
+local function findLiveItemByName(wantedName, allowVisited)
+	local root = Net.GetRoot()
+	if not root then return nil end
+	local closestObject, closestPart, closestDistance = nil, nil, math.huge
+	for _, object in ipairs(getCollectibleSearchPool()) do
+		if itemNameMatches(object, wantedName) and not isItemMarkedGone(object) then
+			local part = getLiveItemPart(object)
+			if part and (allowVisited or not isVisitedPosition(part.Position)) then
+				local distance = (root.Position - part.Position).Magnitude
+				if distance < closestDistance then
+					closestDistance = distance
+					closestObject = object
+					closestPart = part
+				end
+			end
 		end
-	end)
+	end
+	if closestObject and closestPart then
+		return wantedName, closestPart.Position, closestObject, closestPart
+	end
+	return nil
+end
+
+local function findNextCollectTarget()
+	for pass = 1, 2 do
+		local allowVisited = pass == 2
+		for _, wantedName in ipairs(primaryCollectOrder) do
+			local itemName, position, object, part = findLiveItemByName(wantedName, allowVisited)
+			if itemName and object and part then return itemName, position, object, part end
+		end
+	end
+	return nil
 end
 
 function Items.StopPriorityCollect(mode, message, notInLobby)
-	local title = Items.GetPriorityCollectTitle(mode)
-	Items.SetPriorityCollectEnabled(mode, false)
+	local isEarly = mode ~= "Auto"
+	local title = isEarly and "Early Auto Collect" or "Auto collect"
+	if isEarly then
+		Items.EarlyAutoCollectEnabled = false
+	else
+		Items.AutoCollectEnabled = false
+	end
 	setMovementPaused(false)
-	Items.RestoreEarlyAutoCollectConflicts(mode, true)
 	if notInLobby then Items.EarlyAutoCollectNotInLobby = true end
-	if mode == "Auto" and Items.AutoCollectToggle then
+	if isEarly then
+		if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end
+	elseif Items.AutoCollectToggle then
 		Items.AutoCollectToggle.Set(false, false)
-	elseif Items.EarlyAutoCollectToggle then
-		Items.EarlyAutoCollectToggle.Set(false, false)
 	end
 	if message then createNotification(title, message) end
 end
 
-function Items.StopEarlyAutoCollect(message, notInLobby) Items.StopPriorityCollect("Early", message, notInLobby) end
-
-function Items.ResetPriorityCollectState(mode)
+local function resetPriorityCollect(mode)
 	local isEarly = mode ~= "Auto"
-	local collectOrder = isEarly and Items.PermanentCollectStopOrder or autoCollectPriority
-	Items.SetPriorityCollectEnabled(mode, true)
-	Items.EarlyAutoCollectPauseUntil = 0
-	Items.EarlyAutoCollectZeroPauseTriggered = false
-	Items.FullPriorityCollectUnlocked = true
-	Items.EarlyAutoCollectPermanentSeen = false
-	Items.EarlyAutoCollectConfirmingPermanents = false
-	Items.EarlyAutoCollectConfirmAt = 0
-	Items.EarlyAutoCollectConfirmCount = 0
-	primaryCollectOrder = collectOrder
+	primaryCollectOrder = isEarly and Items.PermanentCollectStopOrder or autoCollectPriority
 	pinnedItemOrder = primaryCollectOrder
 	searchAllItemsUnlocked = true
-	setItemSearchTargets(collectOrder)
-	visitedCollectPositions = {}
-	ignoredCollectTargets = {}
-	ignoredCollectPositions = {}
-	invalidateCollectibleSearchPool()
-	Teleport.Cooldown = Teleport.DefaultCooldown
-	if Teleport.ApplyCustomSettings then
-		Teleport.ApplyCustomSettings()
-	else
-		Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
-		Teleport.Debounce = Teleport.DefaultDebounce
-		Teleport.PostFLock = Teleport.DefaultPostFLock
-		Items.TeleportDebounce = Teleport.DefaultDebounce
-	end
+	setItemSearchTargets(primaryCollectOrder)
+	visitedPositions = {}
+	ignoredTargets = {}
+	Items.EarlyAutoCollectPauseUntil = 0
 end
 
-function Items.UnlockFullPriorityCollect()
-	if Items.FullPriorityCollectUnlocked then return end
-	Items.FullPriorityCollectUnlocked = true
-	Items.EarlyAutoCollectConfirmingPermanents = false
-	Items.EarlyAutoCollectConfirmAt = 0
-	Items.EarlyAutoCollectConfirmCount = 0
-	primaryCollectOrder = autoCollectPriority
-	pinnedItemOrder = autoCollectPriority
-	searchAllItemsUnlocked = true
-	setItemSearchTargets(autoCollectPriority)
-	invalidateCollectibleSearchPool()
-	createNotification("Auto collect", "Permanent items collected. Continuing priority order.", "Success")
-end
-
-function Items.StartEarlyAutoCollectZeroPauseWatcher()
-	if Items.EarlyAutoCollectZeroPauseWatcherActive then return end
-	Items.EarlyAutoCollectZeroPauseWatcherActive = true
-	Items.EarlyAutoCollectZeroPauseTriggered = false
-	task.spawn(function()
-		local sawTimer = false
-		local lastNumber = nil
-		local deadline = os.clock() + 120
-		while Items.EarlyAutoCollectEnabled and os.clock() < deadline do
-			local number = Main.FindSlapRoyaleTimer()
-			if number then
-				sawTimer = true
-				lastNumber = number
-				if number <= 0 then break end
-			elseif sawTimer and lastNumber and lastNumber <= 1 then
-				break
-			end
-			task.wait(0.1)
-		end
-		if Items.EarlyAutoCollectEnabled and not Items.EarlyAutoCollectZeroPauseTriggered then
-			Items.EarlyAutoCollectZeroPauseTriggered = true
-			task.wait(1)
-			if Items.EarlyAutoCollectEnabled then
-				local resumeDelay = Teleport.GetEarlyAutoCollectResumeDelay and Teleport.GetEarlyAutoCollectResumeDelay() or 11
-				Items.EarlyAutoCollectPauseUntil = math.max(Items.EarlyAutoCollectPauseUntil or 0, os.clock() + resumeDelay)
-				setMovementPaused(false)
-				createNotification("Early Auto Collect", "Round started. Pausing collection for " .. string.format("%.1f", resumeDelay) .. " seconds.", "Info")
-			end
-		end
-		Items.EarlyAutoCollectZeroPauseWatcherActive = false
-	end)
-end
-
-function Items.RunPriorityAutoCollect(mode)
+function Items.RunPriorityCollect(mode)
 	local isEarly = mode ~= "Auto"
-	local title = Items.GetPriorityCollectTitle(mode)
-	local emptyTargetCount = 0
+	local title = isEarly and "Early Auto Collect" or "Auto collect"
 	setMovementPaused(true)
+
 	if isEarly then
-		Items.EarlyAutoCollectSawTimer = false
-		Items.StartEarlyAutoCollectZeroPauseWatcher()
 		local waitDeadline = os.clock() + 120
+		local sawTimer = false
 		while Items.EarlyAutoCollectEnabled and os.clock() < waitDeadline do
 			local number = Main.FindSlapRoyaleTimer()
 			if number then
-				Items.EarlyAutoCollectSawTimer = true
+				sawTimer = true
 				if number <= 3 then break end
-			elseif Items.EarlyAutoCollectSawTimer then
+			elseif sawTimer then
 				break
 			end
 			task.wait(0.1)
 		end
+		if Items.EarlyAutoCollectEnabled then
+			Items.EarlyAutoCollectPauseUntil = os.clock() + 11
+			setMovementPaused(false)
+			createNotification(title, "Round started. Pausing 11s.", "Info")
+		end
 	end
-	if not Items.IsPriorityCollectEnabled(mode) then
+
+	local function enabled() return isEarly and Items.EarlyAutoCollectEnabled or Items.AutoCollectEnabled end
+	if not enabled() then
 		setMovementPaused(false)
 		return
 	end
-	Teleport.Cooldown = Teleport.DefaultCooldown
-	if Teleport.ApplyCustomSettings then
-		Teleport.ApplyCustomSettings()
-	else
-		Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
-		Teleport.Debounce = Teleport.DefaultDebounce
-		Teleport.PostFLock = Teleport.DefaultPostFLock
-		Items.TeleportDebounce = Teleport.DefaultDebounce
-	end
-	createNotification(title, isEarly and "Timer hit 3. Starting priority collection." or "Starting priority collection.", "Success")
+
+	createNotification(title, isEarly and "Timer hit 3. Collecting." or "Collecting.", "Success")
 	local runtimeDeadline = os.clock() + 600
-	while Items.IsPriorityCollectEnabled(mode) and os.clock() < runtimeDeadline do
-		setMovementPaused(true)
-		while isEarly and Items.IsPriorityCollectEnabled(mode) and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) do
+	local emptyCount = 0
+
+	while enabled() and os.clock() < runtimeDeadline do
+		if isEarly and os.clock() < Items.EarlyAutoCollectPauseUntil then
 			setMovementPaused(false)
-			task.wait(0.05)
+			task.wait(0.08)
+			continue
 		end
-		if isEarly and Items.IsPriorityCollectEnabled(mode) then setMovementPaused(true) end
-		if Items.IsPriorityCollectEnabled(mode) and not Items.FullPriorityCollectUnlocked and Items.ShouldFinishEarlyAutoCollectPermanents() then
-			Items.UnlockFullPriorityCollect()
-		end
+		setMovementPaused(true)
+
 		local teleportWait = Teleport.GetWaitBeforeTeleport(Items.TeleportDebounce)
 		if teleportWait > 0 then
-			task.wait(math.clamp(teleportWait, 0.1, 0.5))
+			task.wait(math.clamp(teleportWait, 0.1, 0.4))
 			continue
 		end
 		if not Teleport.CanTeleport(Items.TeleportDebounce, true, true) then
-			task.wait(0.15)
+			task.wait(0.12)
 			continue
 		end
-		local itemName, itemCFrame, itemPosition, itemObject, itemPart = findNextCollectTarget()
+
+		local itemName, position, itemObject, itemPart = findNextCollectTarget()
 		if not itemName then
-			if isItemScanLoading() then
-				emptyTargetCount = 0
-				task.wait(0.05)
+			if Items.SearchCacheBusy then
+				emptyCount = 0
+				task.wait(0.06)
 				continue
 			end
-			if not Items.FullPriorityCollectUnlocked then
-				Items.UnlockFullPriorityCollect()
-				emptyTargetCount = 0
-				task.wait(0.05)
-				continue
-			end
-			emptyTargetCount += 1
-			if emptyTargetCount >= 8 then
-				Items.StopPriorityCollect(mode, "Priority list finished.", false)
+			emptyCount += 1
+			if emptyCount >= 8 then
+				Items.StopPriorityCollect(mode, "Priority list finished.")
 				break
 			end
 			task.wait(0.1)
 			continue
 		end
-		emptyTargetCount = 0
+		emptyCount = 0
+
 		if not isSameItemStillThere(itemObject, itemPart, itemName) then
-			ignoreCollectedTarget(itemObject, itemPart, itemPosition)
+			ignoreTarget(itemObject, itemPart, position)
 			task.wait(0.05)
 			continue
 		end
-		local character, root = Wait.ForCharacter(player, 5)
+
+		local character, root = Net.WaitForStable(0.35)
 		if root then
-			ignoreCollectedTarget(itemObject, itemPart, itemPosition)
-			Teleport.MoveRoot(root, Teleport.GetItemCFrame(itemPart, { character, itemObject }), itemPart.Position)
-			Teleport.StabilizeItemView(root, itemPart)
+			ignoreTarget(itemObject, itemPart, position)
+			Net.Teleport(root, Teleport.GetItemCFrame(itemPart, { character, itemObject }), itemPart.Position)
 			Teleport.AddStrike()
-			Teleport.StartFBlock()
+			Teleport.StartFBlock(Teleport.PostFLock)
+			Items.StartBurst(itemObject, itemPart, itemName, 1.2)
 			createNotification(title, "Collected " .. itemName)
-			task.delay(0.05, function()
-				if Items.IsPriorityCollectEnabled(mode) and isSameItemStillThere(itemObject, itemPart, itemName) then
-					Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName, 1.35)
-				end
-			end)
 		end
-		task.wait(0.5)
+		task.wait(0.35)
 	end
+
 	setMovementPaused(false)
 end
 
-function Items.RunEarlyAutoCollect() Items.RunPriorityAutoCollect("Early") end
-function Items.RunAutoCollect() Items.RunPriorityAutoCollect("Auto") end
+function Items.SetAutoCollect(state, silent)
+	if state then
+		if Items.AutoCollectEnabled then return end
+		if Items.EarlyAutoCollectEnabled then
+			if not silent then createNotification("Auto collect", "Turn Early Auto Collect off first.", "Warning") end
+			task.defer(function() if Items.AutoCollectToggle then Items.AutoCollectToggle.Set(false, false) end end)
+			return
+		end
+		if autoPermanentEnabled then
+			autoPermanentEnabled = false
+			if autoPermanentToggle then autoPermanentToggle.Set(false, false) end
+		end
+		Items.AutoCollectEnabled = true
+		resetPriorityCollect("Auto")
+		if not silent then createNotification("Auto collect", "Starting priority collection.", "Info") end
+		if not Items.AutoCollectThread then
+			Items.AutoCollectThread = task.spawn(function()
+				Items.RunPriorityCollect("Auto")
+				Items.AutoCollectThread = nil
+			end)
+		end
+	else
+		Items.AutoCollectEnabled = false
+		setMovementPaused(false)
+		if not silent then createNotification("Auto collect", "Auto collect disabled.") end
+	end
+end
 
 function Items.SetEarlyAutoCollect(state, silent)
 	if state then
 		if Items.EarlyAutoCollectNotInLobby then
-			if not silent then createNotification("Early Auto Collect", "Not in lobby", "Warning") end
+			if not silent then createNotification("Early Auto Collect", "Not in lobby.", "Warning") end
 			task.defer(function() if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end end)
 			return
 		end
 		if UI.IsLocalPlayerInBus and UI.IsLocalPlayerInBus() then
-			if not silent then createNotification("Early Auto Collect", "You cannot start this while already in the bus.", "Warning") end
+			if not silent then createNotification("Early Auto Collect", "You are in the bus.", "Warning") end
 			task.defer(function() if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end end)
 			return
 		end
-		local timerNumber = Main.FindSlapRoyaleTimer()
-		if not timerNumber then
+		local timer = Main.FindSlapRoyaleTimer()
+		if not timer then
 			if not silent then createNotification("Early Auto Collect", "No countdown detected.", "Warning") end
 			task.defer(function() if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end end)
 			return
 		end
-		if timerNumber <= 3 then
-			if not silent then createNotification("Early Auto Collect", "Must be activated before there are 3 seconds left.", "Warning") end
+		if timer <= 3 then
+			if not silent then createNotification("Early Auto Collect", "Activate before 3s left.", "Warning") end
 			task.defer(function() if Items.EarlyAutoCollectToggle then Items.EarlyAutoCollectToggle.Set(false, false) end end)
 			return
 		end
@@ -3025,58 +2505,29 @@ function Items.SetEarlyAutoCollect(state, silent)
 		end
 		if UI.ToggleRefs.EarlyBusJump then UI.ToggleRefs.EarlyBusJump.Set(true, false) end
 		if UI.SetAutoEarlyBusJump then UI.SetAutoEarlyBusJump(true, true) end
-		Items.DisableEarlyAutoCollectConflicts("Early", silent)
-		Items.ResetPriorityCollectState("Early")
-		if not silent then createNotification("Early Auto Collect", "Waiting for countdown to end.", "Info") end
+		if autoPermanentEnabled then
+			autoPermanentEnabled = false
+			if autoPermanentToggle then autoPermanentToggle.Set(false, false) end
+		end
+		Items.EarlyAutoCollectEnabled = true
+		resetPriorityCollect("Early")
+		if not silent then createNotification("Early Auto Collect", "Waiting for countdown.", "Info") end
 		if not Items.EarlyAutoCollectThread then
 			Items.EarlyAutoCollectThread = task.spawn(function()
-				Items.RunEarlyAutoCollect()
+				Items.RunPriorityCollect("Early")
 				Items.EarlyAutoCollectThread = nil
 			end)
 		end
 	else
 		Items.EarlyAutoCollectEnabled = false
 		setMovementPaused(false)
-		Items.RestoreEarlyAutoCollectConflicts("Early", silent)
 		if not silent then createNotification("Early Auto Collect", "Early Auto Collect disabled.") end
 	end
 end
 
-function Items.SetAutoCollect(state, silent)
-	if state then
-		if Items.AutoCollectEnabled then return end
-		if Items.EarlyAutoCollectEnabled then
-			if not silent then createNotification("Auto collect", "Turn Early Auto Collect off first.", "Warning") end
-			task.defer(function() if Items.AutoCollectToggle then Items.AutoCollectToggle.Set(false, false) end end)
-			return
-		end
-		Items.DisableEarlyAutoCollectConflicts("Auto", silent)
-		Items.ResetPriorityCollectState("Auto")
-		if not silent then createNotification("Auto collect", "Starting priority collection.", "Info") end
-		if not Items.AutoCollectThread then
-			Items.AutoCollectThread = task.spawn(function()
-				Items.RunAutoCollect()
-				Items.AutoCollectThread = nil
-			end)
-		end
-	else
-		Items.AutoCollectEnabled = false
-		setMovementPaused(false)
-		Items.RestoreEarlyAutoCollectConflicts("Auto", silent)
-		if not silent then createNotification("Auto collect", "Auto collect disabled.") end
-	end
-end
-
-local autoHealEnabled = false
-local autoHealThread = nil
-local autoHealConnection = nil
-local lastAutoHealUseAt = 0
-local AUTO_HEAL_USE_DEBOUNCE = 0.1
-local healingItems = { "First Aid Kit", "Healing Potion", "Apple", "Bandage" }
-local priorityHotbarItems = { "True Power", "Gravitation Shard", "Lightning Potion", "Forcefield Crystal", "Tomahawk" }
-local permanentUseItems = { "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion", "Frog Potion" }
-local backpackSortItems = { "First Aid Kit", "Healing Potion", "Apple", "Bandage", "Sphere of Fury", "Cube of Ice", "Bomb", "Bombs" }
-
+--==================================================================
+-- Tools
+--==================================================================
 local function getInventoryTools()
 	local tools = {}
 	local character = player.Character
@@ -3126,19 +2577,14 @@ local function getToolSortRank(tool)
 end
 
 local function hasInventoryItemNamed(toolName)
-	local backpack = player:FindFirstChild("Backpack")
-	local character = player.Character
-	if backpack then
-		for _, child in ipairs(backpack:GetChildren()) do
+	local function scan(container)
+		if not container then return false end
+		for _, child in ipairs(container:GetChildren()) do
 			if child:IsA("Tool") and normalizeName(child.Name) == normalizeName(toolName) then return true end
 		end
+		return false
 	end
-	if character then
-		for _, child in ipairs(character:GetChildren()) do
-			if child:IsA("Tool") and normalizeName(child.Name) == normalizeName(toolName) then return true end
-		end
-	end
-	return false
+	return scan(player:FindFirstChild("Backpack")) or scan(player.Character)
 end
 
 local function sortInventory(showNotification)
@@ -3151,12 +2597,12 @@ local function sortInventory(showNotification)
 	autoSortBusy = true
 	autoSortSuppressUntil = os.clock() + 2
 	local tools = {}
-	local holdingFolder = Instance.new("Folder")
-	holdingFolder.Name = "Part"
+	local holder = Instance.new("Folder")
+	holder.Name = "Part"
 	for _, tool in ipairs(backpack:GetChildren()) do
 		if tool:IsA("Tool") and not isLikelyGloveTool(tool) then
 			table.insert(tools, tool)
-			tool.Parent = holdingFolder
+			tool.Parent = holder
 		end
 	end
 	table.sort(tools, function(left, right)
@@ -3169,12 +2615,12 @@ local function sortInventory(showNotification)
 		tool.Parent = backpack
 		task.wait()
 	end
-	holdingFolder:Destroy()
+	holder:Destroy()
 	autoSortBusy = false
 	autoSortSuppressUntil = os.clock() + 2
 	for _, tool in ipairs(getInventoryTools()) do autoSortKnownTools[tool] = true end
 	if showNotification ~= false then
-		createNotification("Auto Sort", "Glove first, priority items next, backpack items kept later.", "Success")
+		createNotification("Auto Sort", "Sorted: glove first, priority next.", "Success")
 	end
 end
 
@@ -3195,21 +2641,6 @@ local function queueAutoSort(child, allowKnownTool)
 	end)
 end
 
-local function queueAutoSortAdded(child) queueAutoSort(child, false) end
-
-local function queueAutoSortBackpackRemoved(child)
-	if not child or not child:IsA("Tool") or not matchesItem(child.Name, itemNames) then return end
-	local removedName = child.Name
-	task.delay(0.15, function()
-		if autoSortEnabled and not hasInventoryItemNamed(removedName) then queueAutoSort(child, true) end
-	end)
-end
-
-local function queueAutoSortInventoryRemoved(child)
-	if not child or not child:IsA("Tool") or not matchesItem(child.Name, itemNames) then return end
-	queueAutoSort(child, true)
-end
-
 local function clearAutoSortConnections()
 	for _, connection in ipairs(autoSortConnections) do connection:Disconnect() end
 	autoSortConnections = {}
@@ -3220,12 +2651,20 @@ local function hookAutoSort()
 	refreshKnownAutoSortTools()
 	local backpack = player:FindFirstChild("Backpack")
 	if backpack then
-		table.insert(autoSortConnections, backpack.ChildAdded:Connect(queueAutoSortAdded))
-		table.insert(autoSortConnections, backpack.ChildRemoved:Connect(queueAutoSortBackpackRemoved))
+		table.insert(autoSortConnections, backpack.ChildAdded:Connect(function(child) queueAutoSort(child, false) end))
+		table.insert(autoSortConnections, backpack.ChildRemoved:Connect(function(child)
+			if not child or not child:IsA("Tool") or not matchesItem(child.Name, itemNames) then return end
+			local removedName = child.Name
+			task.delay(0.15, function()
+				if autoSortEnabled and not hasInventoryItemNamed(removedName) then queueAutoSort(child, true) end
+			end)
+		end))
 	end
 	local character = player.Character
 	if character then
-		table.insert(autoSortConnections, character.ChildRemoved:Connect(queueAutoSortInventoryRemoved))
+		table.insert(autoSortConnections, character.ChildRemoved:Connect(function(child)
+			if child and child:IsA("Tool") and matchesItem(child.Name, itemNames) then queueAutoSort(child, true) end
+		end))
 	end
 end
 
@@ -3234,34 +2673,10 @@ local function setAutoSort(state, silent)
 	if autoSortEnabled then
 		sortInventory(false)
 		hookAutoSort()
-		if not silent then createNotification("Auto Sort", "Auto Sort enabled and sorted.", "Success") end
+		if not silent then createNotification("Auto Sort", "Auto Sort enabled.", "Success") end
 	else
 		clearAutoSortConnections()
 		if not silent then createNotification("Auto Sort", "Auto Sort disabled.") end
-	end
-end
-
-function Items.CleanupAutomation()
-	autoPermanentEnabled = false
-	autoHealEnabled = false
-	autoSortEnabled = false
-	Items.AutoPickupEnabled = false
-	Items.EarlyAutoCollectRestoreAutoPickup = false
-	Items.EarlyAutoCollectRestoreAutoPermanent = false
-	Items.PriorityCollectRestoreAutoPermanent.Auto = false
-	Items.PriorityCollectRestoreAutoPermanent.Early = false
-	Items.CollectCratesBusy = false
-	Items.SetFastCollectCrates(false, true)
-	Items.SetCrateAura(false, true)
-	setMovementPaused(false)
-	clearAutoSortConnections()
-	Items.ClearAutoPickupPart()
-	Items.ClearCrateCollectPart()
-	Items.ClearCrateWatcher()
-	pcall(function() game:GetService("ProximityPromptService").Enabled = true end)
-	if autoHealConnection then
-		autoHealConnection:Disconnect()
-		autoHealConnection = nil
 	end
 end
 
@@ -3270,8 +2685,8 @@ local function useTool(tool, fastMode)
 	local now = os.clock()
 	local spacing = fastMode and AUTO_PERMANENT_USE_DEBOUNCE or TOOL_USE_SPACING
 	if now - lastToolUseAt < spacing then return false end
-	local character, root = Wait.ForCharacter(player, 4)
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local character, root = Wait.ForCharacter(4)
+	local humanoid = Net.GetHumanoid(character)
 	if not humanoid or not tool or not tool:IsA("Tool") or humanoid.Health <= 0 then return false end
 	toolUseBusy = true
 	local used = false
@@ -3290,10 +2705,6 @@ local function useTool(tool, fastMode)
 			Wait.For(function() return tool.Parent == character end, 0.6, 0.02)
 		end
 		if tool.Parent == character then
-			if root then
-				root.AssemblyAngularVelocity = Vector3.zero
-				root.AssemblyLinearVelocity = Vector3.zero
-			end
 			used = pcall(function()
 				tool:Activate()
 				if fastMode then
@@ -3301,7 +2712,7 @@ local function useTool(tool, fastMode)
 					tool:Activate()
 				end
 			end)
-			task.wait(fastMode and 0.03 or 0.35)
+			task.wait(fastMode and 0.03 or 0.3)
 			if root then
 				root.AssemblyAngularVelocity = Vector3.zero
 				root.AssemblyLinearVelocity = Vector3.zero
@@ -3312,7 +2723,6 @@ local function useTool(tool, fastMode)
 				humanoid:ChangeState(Enum.HumanoidStateType.Running)
 			end
 			lastToolUseAt = os.clock()
-			task.wait(fastMode and 0.005 or 0.3)
 		end
 	end)
 	toolUseBusy = false
@@ -3320,17 +2730,8 @@ local function useTool(tool, fastMode)
 end
 
 local function findMatchingTool(itemList)
-	local character = player.Character
-	local backpack = player:FindFirstChild("Backpack")
-	if character then
-		for _, tool in ipairs(character:GetChildren()) do
-			if tool:IsA("Tool") and matchesItem(tool.Name, itemList) then return tool end
-		end
-	end
-	if backpack then
-		for _, tool in ipairs(backpack:GetChildren()) do
-			if tool:IsA("Tool") and matchesItem(tool.Name, itemList) then return tool end
-		end
+	for _, tool in ipairs(getInventoryTools()) do
+		if matchesItem(tool.Name, itemList) then return tool end
 	end
 	return nil
 end
@@ -3338,20 +2739,9 @@ end
 function Items.GetMatchingInventoryTools(itemList)
 	local tools = {}
 	for _, tool in ipairs(getInventoryTools()) do
-		if tool:IsA("Tool") and matchesItem(tool.Name, itemList) then table.insert(tools, tool) end
+		if matchesItem(tool.Name, itemList) then table.insert(tools, tool) end
 	end
 	return tools
-end
-
-function Items.PulseToolUseInput(tool)
-	if not tool or not tool.Parent then return false end
-	local activated = false
-	for _ = 1, 2 do
-		if not tool.Parent then break end
-		if pcall(function() tool:Activate() end) then activated = true end
-		task.wait(0.03)
-	end
-	return activated
 end
 
 function Items.ToolIsInInventory(tool)
@@ -3368,7 +2758,7 @@ function Items.UseAllMatchingTools(itemList, label, pluralName)
 			return
 		end
 		local usedCount = 0
-		local failedAttempts = 0
+		local failed = 0
 		local deadline = os.clock() + 15
 		for _ = 1, 80 do
 			if os.clock() > deadline then break end
@@ -3381,7 +2771,6 @@ function Items.UseAllMatchingTools(itemList, label, pluralName)
 					break
 				end
 				useTool(tool, true)
-				Items.PulseToolUseInput(tool)
 				for _ = 1, 5 do
 					if not tool.Parent or not matchesItem(tool.Name, itemList) or not Items.ToolIsInInventory(tool) then
 						used = true
@@ -3394,14 +2783,13 @@ function Items.UseAllMatchingTools(itemList, label, pluralName)
 			end
 			if used then
 				usedCount += 1
-				failedAttempts = 0
+				failed = 0
 				task.wait(0.04)
 			else
-				failedAttempts += 1
-				local character = player.Character
-				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+				failed += 1
+				local humanoid = Net.GetHumanoid()
 				if humanoid then pcall(function() humanoid:UnequipTools() end) end
-				if failedAttempts >= 2 then break end
+				if failed >= 2 then break end
 				task.wait(0.08)
 			end
 		end
@@ -3419,8 +2807,8 @@ function Items.UseAllItems() Items.UseAllMatchingTools(itemNames, "Use All Items
 
 function Items.DropTool(tool)
 	if not tool or not tool:IsA("Tool") or not tool.Parent then return false end
-	local character = Wait.ForCharacter(player, 4)
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local character = Wait.ForCharacter(4)
+	local humanoid = Net.GetHumanoid(character)
 	if not humanoid then return false end
 	pcall(function() tool.CanBeDropped = true end)
 	if tool.Parent ~= character then
@@ -3429,7 +2817,6 @@ function Items.DropTool(tool)
 	end
 	if tool.Parent ~= character then return false end
 	local ok = pcall(function()
-		local VirtualInputManager = game:GetService("VirtualInputManager")
 		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
 		task.wait(0.02)
 		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
@@ -3449,17 +2836,17 @@ function Items.DropMatchingTools(itemList, label, pluralName)
 			createNotification(label, "No " .. pluralName .. " found.", "Warning")
 			return
 		end
-		local droppedCount = 0
+		local dropped = 0
 		local deadline = os.clock() + 20
 		for _, tool in ipairs(tools) do
 			if os.clock() > deadline then break end
 			if tool and tool.Parent and matchesItem(tool.Name, itemList) then
-				if Items.DropTool(tool) then droppedCount += 1 end
+				if Items.DropTool(tool) then dropped += 1 end
 				task.wait(0.02)
 			end
 		end
-		if droppedCount > 0 then
-			createNotification(label, "Dropped " .. tostring(droppedCount) .. " " .. pluralName .. ".", "Success")
+		if dropped > 0 then
+			createNotification(label, "Dropped " .. tostring(dropped) .. " " .. pluralName .. ".", "Success")
 		else
 			createNotification(label, "Could not drop any " .. pluralName .. ".", "Warning")
 		end
@@ -3470,86 +2857,50 @@ function Items.DropAllItems() Items.DropMatchingTools(itemNames, "Drop All Items
 function Items.DropAllPermanents() Items.DropMatchingTools(permanentUseItems, "Drop Permanent Items", "permanent item(s)") end
 
 function Items.GetTemporaryDropItems()
-	local tempItems = {}
+	local temp = {}
 	for _, itemName in ipairs(itemNames) do
-		if not matchesItem(itemName, permanentUseItems) then table.insert(tempItems, itemName) end
+		if not matchesItem(itemName, permanentUseItems) then table.insert(temp, itemName) end
 	end
-	return tempItems
+	return temp
 end
 
 function Items.DropTempItems() Items.DropMatchingTools(Items.GetTemporaryDropItems(), "Drop Temp Items", "temporary item(s)") end
 
 local function tryAutoHeal()
-	if not autoHealEnabled or toolUseBusy or os.clock() - lastToolUseAt < TOOL_USE_SPACING then return end
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local now = os.clock()
-	local threshold = humanoid and math.max(30, humanoid.MaxHealth * 0.45) or 30
-	if humanoid and humanoid.Health > 0 and humanoid.Health <= threshold and now - lastAutoHealUseAt >= AUTO_HEAL_USE_DEBOUNCE then
-		local tool = findMatchingTool(healingItems)
-		if tool then
-			lastAutoHealUseAt = now
-			if not useTool(tool) then lastAutoHealUseAt = os.clock() end
-		end
+	if not autoHealEnabled or toolUseBusy or now - lastToolUseAt < TOOL_USE_SPACING then return end
+	local humanoid = Net.GetHumanoid()
+	if not humanoid or humanoid.Health <= 0 then return end
+	local threshold = math.max(30, humanoid.MaxHealth * 0.45)
+	if humanoid.Health > threshold or now - lastAutoHealUseAt < 0.15 then return end
+	local tool = findMatchingTool(healingItems)
+	if tool then
+		lastAutoHealUseAt = now
+		if not useTool(tool) then lastAutoHealUseAt = os.clock() end
 	end
 end
 
-local function tryAutoUsePermanentItem()
-	if not autoPermanentEnabled or toolUseBusy or os.clock() - lastAutoPermanentUseAt < AUTO_PERMANENT_USE_DEBOUNCE then return false end
-	local tool = nil
-	local now = os.clock()
-	for _, candidate in ipairs(getInventoryTools()) do
-		if candidate:IsA("Tool") and matchesItem(candidate.Name, permanentUseItems) then
-			tool = candidate
-			break
-		end
-	end
-	if not tool then
-		autoPermanentSeenAt = {}
-		return false
-	end
-	lastAutoPermanentUseAt = now
-	autoPermanentSeenAt[tool] = nil
-	if useTool(tool, true) then return true end
-	lastAutoPermanentUseAt = os.clock()
-	return false
-end
-
-runAutoUsePermanentItems = function()
-	while autoPermanentEnabled do
-		local used = tryAutoUsePermanentItem()
-		task.wait(used and AUTO_PERMANENT_SCAN_INTERVAL or 0.25)
-	end
-end
+local autoHealEnabled = false
+local autoHealConnection = nil
+local lastAutoHealUseAt = 0
 
 local function hookAutoHealCharacter()
 	if autoHealConnection then
 		autoHealConnection:Disconnect()
 		autoHealConnection = nil
 	end
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if humanoid then
-		autoHealConnection = humanoid.HealthChanged:Connect(function() tryAutoHeal() end)
-	end
-end
-
-local function runAutoHeal()
-	hookAutoHealCharacter()
-	while autoHealEnabled do
-		tryAutoHeal()
-		task.wait(0.5)
-	end
-	autoHealThread = nil
+	local humanoid = Net.GetHumanoid()
+	if humanoid then autoHealConnection = humanoid.HealthChanged:Connect(tryAutoHeal) end
 end
 
 function Items.SetAutoHeal(state, silent)
 	autoHealEnabled = state == true
 	if autoHealEnabled then
 		hookAutoHealCharacter()
-		if not autoHealThread then autoHealThread = task.spawn(runAutoHeal) end
+		if not Ticker.Has("autoheal") then Ticker.Add("autoheal", 0.5, tryAutoHeal) end
 		if not silent then createNotification("Auto Heal", "Auto Heal enabled.", "Success") end
 	else
+		Ticker.Remove("autoheal")
 		if autoHealConnection then
 			autoHealConnection:Disconnect()
 			autoHealConnection = nil
@@ -3558,77 +2909,93 @@ function Items.SetAutoHeal(state, silent)
 	end
 end
 
+local function tryAutoUsePermanentItem()
+	if not autoPermanentEnabled or toolUseBusy or os.clock() - lastAutoPermanentUseAt < AUTO_PERMANENT_USE_DEBOUNCE then return end
+	local tool = findMatchingTool(permanentUseItems)
+	if not tool then return end
+	lastAutoPermanentUseAt = os.clock()
+	if not useTool(tool, true) then lastAutoPermanentUseAt = os.clock() end
+end
+
+local function setAutoPermanentItems(state, silent)
+	if state == true and (Items.AutoCollectEnabled or Items.EarlyAutoCollectEnabled) then
+		autoPermanentEnabled = false
+		lastAutoPermanentUseAt = 0
+		if autoPermanentToggle then autoPermanentToggle.Set(false, false) end
+		if not silent then createNotification("Auto Use", "Off while collecting.", "Info") end
+		return
+	end
+	autoPermanentEnabled = state == true
+	if autoPermanentEnabled then
+		lastAutoPermanentUseAt = 0
+		if not Ticker.Has("autopermanent") then Ticker.Add("autopermanent", 0.15, tryAutoUsePermanentItem) end
+		if not silent then createNotification("Auto Use", "Auto Use Permanent Items enabled.", "Success") end
+	else
+		Ticker.Remove("autopermanent")
+		if not silent then createNotification("Auto Use", "Auto Use Permanent Items disabled.") end
+	end
+end
+
 function Items.SetAutoPermanentItems(state, silent) setAutoPermanentItems(state, silent) end
 function Items.SetAutoSort(state, silent) setAutoSort(state, silent) end
 
-player.CharacterAdded:Connect(function()
-	task.wait(0.25)
-	if autoHealEnabled then hookAutoHealCharacter() end
-	if autoSortEnabled then hookAutoSort() end
-end)
-
+--==================================================================
+-- Combat
+--==================================================================
 Combat = {
 	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
-	HitboxRefreshInterval = 0.5, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
-	PlayerTpButtonGuis = {}, PlayerTpButtonConnections = {}, PlayerTpButtonPlayerConnections = {},
-	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
-	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.18, AutoGloveTapScanInterval = 0.3,
-	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
-	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
-	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
-	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
-	LastGloveTpSlapWarning = 0, GloveTpSlapBusy = false, GloveTpSlapInternalActivate = false,
-	GloveTpSlapHoldTime = 0.5, GloveTpSlapDebounce = 1, GloveTpSlapActionName = "GloveTpSlapClickBlock",
-	AntiSlapEnabled = false, AntiSlapConnections = {}, AntiSlapBoxFolder = nil, AntiSlapWasRagdolled = false,
-	AntiSlapEnabledAt = 0, AntiSlapActiveUntil = 0, LastAntiSlapBoxAt = 0, LastAntiSlapCheckAt = 0,
-	AntiSlapCheckInterval = 0.35, AntiSlapBoxDuration = 1, GloveSizeScale = 1, GloveSizeMin = 1,
-	GloveSizeMax = 8, GloveSizeStep = 0.25, GloveSizeOriginals = {}, GloveSizeLabel = nil,
-	GloveSizeConnections = {}, GloveSizeCharacterAddedConnection = nil
+	HitboxRefreshInterval = 0.5, LastHitboxRefresh = 0,
+	AutoGloveTapEnabled = false, AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.2,
+	LastAutoGloveTap = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
+	SlapAuraRange = 20, SlapAuraInterval = 0.5, SlapAuraRangePart = nil,
+	AutoWinEnabled = false, AutoWinMode = "One at a time", KillTargetPlayer = nil,
+	KillTeleportEnabled = false, KillTargetDropdown = nil,
+	GloveTpSlapEnabled = false, GloveTpSlapConnections = {}, GloveTpSlapCharacterConnections = {},
+	GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0, GloveTpSlapBusy = false,
+	GloveTpSlapInternalActivate = false, GloveTpSlapHoldTime = 0.5, GloveTpSlapDebounce = 1,
+	AntiSlapEnabled = false, AntiSlapConnections = {}, AntiSlapBoxFolder = nil,
+	AntiSlapEnabledAt = 0, AntiSlapActiveUntil = 0, LastAntiSlapCheckAt = 0,
+	AntiSlapCheckInterval = 0.4, GloveSizeScale = 1, GloveSizeMin = 1, GloveSizeMax = 8,
+	GloveSizeStep = 0.25, GloveSizeOriginals = {}, GloveSizeConnections = {},
+	GloveSizeCharacterAddedConnection = nil,
 }
-
 Combat.KnownItemToolLookup = {}
-
-for _, itemName in ipairs({
-	"Apple", "Bandage", "Boba", "Bomb", "Bull's Essence", "Bull's essence", "Cube of Ice", "First Aid Kit",
-	"Forcefield Crystal", "Frog Potion", "Gravitation Shard", "Healing Potion", "Lightning Potion",
-	"Potion of Strength", "Speed Potion", "Sphere of Fury", "Sphere of fury", "Tomahawk", "True Power", "Bombs"
-}) do
-	Combat.KnownItemToolLookup[Utility.NormalizeName(itemName)] = true
-end
+for _, itemName in ipairs(itemNames) do Combat.KnownItemToolLookup[normalizeName(itemName)] = true end
 
 function Combat.IsKnownItemToolName(toolName)
-	if not toolName then return false end
-	return Combat.KnownItemToolLookup[Utility.NormalizeName(toolName)] == true
+	return toolName ~= nil and Combat.KnownItemToolLookup[normalizeName(toolName)] == true
 end
 
 function Combat.GetEnemyRoot(otherPlayer)
-	if otherPlayer == Players.LocalPlayer then return nil end
+	if otherPlayer == player then return nil end
 	local character = otherPlayer.Character
-	if not character then return nil end
-	return character:FindFirstChild("HumanoidRootPart")
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+function Combat.GetPlayerHumanoid(targetPlayer)
+	local character = targetPlayer.Character
+	return character and character:FindFirstChildOfClass("Humanoid")
 end
 
 function Combat.SaveOriginalHitbox(otherPlayer, root)
 	if Combat.SavedHitboxes[otherPlayer] then return end
 	Combat.SavedHitboxes[otherPlayer] = {
 		Size = root.Size, Transparency = root.Transparency, Color = root.Color,
-		Material = root.Material, CanCollide = root.CanCollide
+		Material = root.Material, CanCollide = root.CanCollide,
 	}
 end
 
 function Combat.ApplyHitbox(otherPlayer)
 	local root = Combat.GetEnemyRoot(otherPlayer)
 	if not root then return end
-	local character = otherPlayer.Character
 	local humanoid = Combat.GetPlayerHumanoid(otherPlayer)
 	if not humanoid or humanoid.Health <= 0 then
 		Combat.ResetHitbox(otherPlayer)
 		return
 	end
-	if Combat.IsRagdolledTarget(character, humanoid, otherPlayer) then
+	if Combat.IsRagdolledTarget(otherPlayer.Character, humanoid, otherPlayer) then
 		Combat.ResetHitbox(otherPlayer)
 		return
 	end
@@ -3661,11 +3028,11 @@ function Combat.ResetHitbox(otherPlayer)
 end
 
 function Combat.ClearPlayerHitboxRefresh(otherPlayer)
-	if Combat.HitboxCharacterConnections and Combat.HitboxCharacterConnections[otherPlayer] then
+	if Combat.HitboxCharacterConnections[otherPlayer] then
 		pcall(function() Combat.HitboxCharacterConnections[otherPlayer]:Disconnect() end)
 		Combat.HitboxCharacterConnections[otherPlayer] = nil
 	end
-	if Combat.HitboxStatusConnections and Combat.HitboxStatusConnections[otherPlayer] then
+	if Combat.HitboxStatusConnections[otherPlayer] then
 		for _, connection in ipairs(Combat.HitboxStatusConnections[otherPlayer]) do
 			pcall(function() connection:Disconnect() end)
 		end
@@ -3690,7 +3057,6 @@ end
 
 function Combat.HookPlayerHitboxStatus(otherPlayer, character)
 	if not otherPlayer or otherPlayer == player or not character then return end
-	Combat.HitboxStatusConnections = Combat.HitboxStatusConnections or {}
 	if Combat.HitboxStatusConnections[otherPlayer] then
 		for _, connection in ipairs(Combat.HitboxStatusConnections[otherPlayer]) do
 			pcall(function() connection:Disconnect() end)
@@ -3703,15 +3069,13 @@ function Combat.HookPlayerHitboxStatus(otherPlayer, character)
 		task.defer(function() Combat.RefreshPlayerHitboxForRagdoll(otherPlayer) end)
 	end
 	if humanoid then table.insert(connections, humanoid.StateChanged:Connect(refreshSoon)) end
-	for _, statusName in ipairs({ "Ragdoll", "Ragdolled", "IsRagdolled", "IsInRagdoll", "Ragdolling", "Knocked", "KnockedDown", "Downed", "Stunned" }) do
+	for _, statusName in ipairs({ "Ragdoll", "Ragdolled", "IsRagdolled", "Knocked", "KnockedDown", "Downed" }) do
 		table.insert(connections, otherPlayer:GetAttributeChangedSignal(statusName):Connect(refreshSoon))
 		table.insert(connections, character:GetAttributeChangedSignal(statusName):Connect(refreshSoon))
 		if humanoid then table.insert(connections, humanoid:GetAttributeChangedSignal(statusName):Connect(refreshSoon)) end
 	end
 	table.insert(connections, character.ChildAdded:Connect(refreshSoon))
 	table.insert(connections, character.ChildRemoved:Connect(refreshSoon))
-	table.insert(connections, character.DescendantAdded:Connect(refreshSoon))
-	table.insert(connections, character.DescendantRemoving:Connect(refreshSoon))
 	refreshSoon()
 end
 
@@ -3782,35 +3146,9 @@ function Combat.HasTruthyStatus(object, statusNames)
 	return false
 end
 
-function Combat.HasStrictTruthyStatus(object, statusNames)
-	if not object then return false end
-	for _, statusName in ipairs(statusNames) do
-		local attribute = object:GetAttribute(statusName)
-		if attribute == true or attribute == 1 or attribute == "true" then return true end
-		if typeof(attribute) == "string" and string.lower(attribute) == "true" then return true end
-		local statusObject = object:FindFirstChild(statusName, true)
-		if statusObject then
-			if statusObject:IsA("BoolValue") then
-				if statusObject.Value == true then return true end
-			elseif statusObject:IsA("NumberValue") or statusObject:IsA("IntValue") then
-				if statusObject.Value ~= 0 then return true end
-			elseif statusObject:IsA("StringValue") then
-				local value = string.lower(statusObject.Value)
-				if value == "true" or value == "ragdoll" or value == "ragdolled" then return true end
-			end
-		end
-	end
-	return false
-end
-
 function Combat.IsRagdolledTarget(character, humanoid, targetPlayer)
-	local ragdollStatuses = {
-		"Ragdoll", "Ragdolled", "IsRagdolled", "IsInRagdoll", "Ragdolling",
-		"Knocked", "KnockedDown", "Downed", "Stunned"
-	}
-	if Combat.HasTruthyStatus(targetPlayer, ragdollStatuses)
-		or Combat.HasTruthyStatus(character, ragdollStatuses)
-		or Combat.HasTruthyStatus(humanoid, ragdollStatuses) then
+	local statuses = { "Ragdoll", "Ragdolled", "IsRagdolled", "Knocked", "KnockedDown", "Downed", "Stunned" }
+	if Combat.HasTruthyStatus(targetPlayer, statuses) or Combat.HasTruthyStatus(character, statuses) or Combat.HasTruthyStatus(humanoid, statuses) then
 		return true
 	end
 	if humanoid.PlatformStand or humanoid:GetState() == Enum.HumanoidStateType.Ragdoll then return true end
@@ -3819,9 +3157,20 @@ function Combat.IsRagdolledTarget(character, humanoid, targetPlayer)
 		or state == Enum.HumanoidStateType.GettingUp
 end
 
+function Combat.GetValidPlayerTarget(targetPlayer)
+	if not targetPlayer or targetPlayer == player then return nil, nil, nil end
+	local character = targetPlayer.Character
+	if not character then return nil, nil, nil end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or humanoid.Health <= 0 then return nil, nil, nil end
+	if Combat.IsRagdolledTarget(character, humanoid, targetPlayer) then return nil, nil, nil end
+	return character, humanoid, root
+end
+
 function Combat.IsGlovePart(object)
 	if not object or not object:IsA("BasePart") then return false end
-	local name = Utility.NormalizeName(object.Name)
+	local name = normalizeName(object.Name)
 	return string.find(name, "glove") or string.find(name, "hand") or string.find(name, "handle")
 end
 
@@ -3842,17 +3191,6 @@ function Combat.GetAutoTapOverlapParams(parts)
 	return params
 end
 
-function Combat.GetAutoTapGlovePadding(parts)
-	local padding = 2
-	for _, part in ipairs(parts) do
-		if part and part.Parent then
-			local size = part.Size
-			padding = math.max(padding, math.max(size.X, size.Y, size.Z) * 0.5)
-		end
-	end
-	return padding
-end
-
 function Combat.GetEquippedGloveParts(tool)
 	local parts = {}
 	if not Combat.IsEquippedGloveTool(tool) then return parts end
@@ -3863,8 +3201,7 @@ function Combat.GetEquippedGloveParts(tool)
 end
 
 function Combat.GetCharacterGloveParts(character)
-	local parts = {}
-	local seen = {}
+	local parts, seen = {}, {}
 	if not character then return parts end
 	for _, child in ipairs(character:GetChildren()) do
 		if child:IsA("Tool") and not Combat.IsKnownItemToolName(child.Name) then
@@ -3898,11 +3235,17 @@ end
 function Combat.ArePartsInsideHitbox(parts, hitboxRoot)
 	if #parts == 0 or not hitboxRoot then return false end
 	local hitboxSize = Combat.GetAutoTapHitboxSize(hitboxRoot)
-	local padding = Combat.GetAutoTapGlovePadding(parts)
-	local ok, touchingParts = pcall(function()
+	local padding = 2
+	for _, part in ipairs(parts) do
+		if part and part.Parent then
+			local size = part.Size
+			padding = math.max(padding, math.max(size.X, size.Y, size.Z) * 0.5)
+		end
+	end
+	local ok, touching = pcall(function()
 		return workspace:GetPartBoundsInBox(hitboxRoot.CFrame, hitboxSize + Vector3.new(padding * 2, padding * 2, padding * 2), Combat.GetAutoTapOverlapParams(parts))
 	end)
-	if ok and touchingParts and #touchingParts > 0 then return true end
+	if ok and touching and #touching > 0 then return true end
 	for _, part in ipairs(parts) do
 		if Combat.IsPartInsideHitbox(part, hitboxRoot, hitboxSize, padding) then return true end
 	end
@@ -3915,25 +3258,21 @@ function Combat.IsTargetInAutoTapRange(root, targetRoot)
 	local targetRadius = math.max(targetSize.X, targetSize.Y, targetSize.Z) * 0.5
 	local localRadius = math.max(root.Size.X, root.Size.Y, root.Size.Z) * 0.5
 	local gloveReach = math.max(6, (Combat.GloveSizeScale or 1) * 4)
-	local triggerDistance = targetRadius + localRadius + gloveReach
+	local trigger = targetRadius + localRadius + gloveReach
 	local offset = root.Position - targetRoot.Position
-	return offset:Dot(offset) <= triggerDistance * triggerDistance
+	return offset:Dot(offset) <= trigger * trigger
 end
 
 function Combat.FindAutoGloveTapTarget()
 	local tool = Combat.GetEquippedTool()
-	local equippedGloveParts = Combat.GetEquippedGloveParts(tool)
-	if #equippedGloveParts == 0 then return nil end
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local gloveParts = Combat.GetEquippedGloveParts(tool)
+	if #gloveParts == 0 then return nil end
+	local root = Net.GetRoot()
 	for _, targetPlayer in ipairs(Players:GetPlayers()) do
 		local targetCharacter, _, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
-		if targetRoot and (Combat.ArePartsInsideHitbox(equippedGloveParts, targetRoot) or Combat.IsTargetInAutoTapRange(root, targetRoot)) then
-			return targetPlayer
-		end
-		if root and targetCharacter and targetRoot and Combat.IsTargetInAutoTapRange(root, targetRoot) then
-			local enemyGloveParts = Combat.GetCharacterGloveParts(targetCharacter)
-			if Combat.ArePartsInsideHitbox(enemyGloveParts, root) then return targetPlayer end
+		if targetRoot then
+			if Combat.ArePartsInsideHitbox(gloveParts, targetRoot) then return targetPlayer end
+			if root and Combat.IsTargetInAutoTapRange(root, targetRoot) then return targetPlayer end
 		end
 	end
 	return nil
@@ -3950,31 +3289,17 @@ function Combat.TapEquippedGlove()
 	return pcall(function() tool:Activate() end)
 end
 
-function Combat.StartAutoGloveTap()
-	if Combat.AutoGloveTapThread then return end
-	Combat.AutoGloveTapThread = task.spawn(function()
-		while Combat.AutoGloveTapEnabled do
-			if Combat.FindAutoGloveTapTarget() then Combat.TapEquippedGlove() end
-			task.wait(Combat.AutoGloveTapScanInterval)
-		end
-		Combat.AutoGloveTapThread = nil
-	end)
-end
-
-function Combat.StopAutoGloveTap()
-	if Combat.AutoGloveTapConnection then
-		Combat.AutoGloveTapConnection:Disconnect()
-		Combat.AutoGloveTapConnection = nil
-	end
-end
-
 function Combat.SetAutoGloveTap(state, silent)
 	Combat.AutoGloveTapEnabled = state == true
 	if Combat.AutoGloveTapEnabled then
-		Combat.StartAutoGloveTap()
+		if not Ticker.Has("autoslap") then
+			Ticker.Add("autoslap", 0.25, function()
+				if Combat.FindAutoGloveTapTarget() then Combat.TapEquippedGlove() end
+			end)
+		end
 		if not silent then createNotification("Auto Slap", "Auto Slap enabled.", "Success") end
 	else
-		Combat.StopAutoGloveTap()
+		Ticker.Remove("autoslap")
 		if not silent then createNotification("Auto Slap", "Auto Slap disabled.") end
 	end
 end
@@ -3982,59 +3307,54 @@ end
 function Combat.GetSlapRemote() return Net.GetSlapRemote() end
 
 function Combat.CanUseSlapAuraTarget(targetPlayer)
-	if targetPlayer == player then return nil, nil end
+	if targetPlayer == player then return nil end
 	local localCharacter = player.Character
 	local localRoot = localCharacter and localCharacter:FindFirstChild("HumanoidRootPart")
 	local targetCharacter = targetPlayer.Character
 	local targetRoot = targetCharacter and targetCharacter:FindFirstChild("HumanoidRootPart")
-	if not localCharacter or not localRoot or not targetCharacter or not targetRoot then return nil, nil end
-	if targetCharacter:FindFirstChild("Dead") then return nil, nil end
-	if targetCharacter:GetAttribute("inBus") == true or localCharacter:GetAttribute("inBus") == true then return nil, nil end
-	if targetCharacter:GetAttribute("inMatch") ~= true or localCharacter:GetAttribute("inMatch") ~= true then return nil, nil end
-	if localCharacter:GetAttribute("Ragdolled") ~= false then return nil, nil end
-	if (localRoot.Position - targetRoot.Position).Magnitude > Combat.SlapAuraRange then return nil, nil end
-	return targetRoot, localRoot
-end
-
-function Combat.StartSlapAura()
-	if Combat.SlapAuraThread then return end
-	Combat.SlapAuraThread = task.spawn(function()
-		while Combat.SlapAuraEnabled do
-			for _, targetPlayer in ipairs(Players:GetPlayers()) do
-				local targetRoot = Combat.CanUseSlapAuraTarget(targetPlayer)
-				if targetRoot then Net.QueueSlap(targetRoot) end
-			end
-			task.wait(Combat.SlapAuraInterval)
-		end
-		Combat.SlapAuraThread = nil
-	end)
+	if not localCharacter or not localRoot or not targetCharacter or not targetRoot then return nil end
+	if targetCharacter:FindFirstChild("Dead") then return nil end
+	if targetCharacter:GetAttribute("inBus") == true or localCharacter:GetAttribute("inBus") == true then return nil end
+	if targetCharacter:GetAttribute("inMatch") ~= true or localCharacter:GetAttribute("inMatch") ~= true then return nil end
+	if localCharacter:GetAttribute("Ragdolled") ~= false then return nil end
+	if (localRoot.Position - targetRoot.Position).Magnitude > Combat.SlapAuraRange then return nil end
+	return targetRoot
 end
 
 function Combat.SetSlapAura(state, silent)
 	Combat.SlapAuraEnabled = state == true
 	if Combat.SlapAuraEnabled then
-		Combat.StartSlapAura()
+		if not Ticker.Has("slapaura") then
+			Ticker.Add("slapaura", Combat.SlapAuraInterval, function()
+				for _, targetPlayer in ipairs(Players:GetPlayers()) do
+					local targetRoot = Combat.CanUseSlapAuraTarget(targetPlayer)
+					if targetRoot then Net.QueueSlap(targetRoot) end
+				end
+			end)
+		end
 		if not silent then createNotification("Slap Aura", "Slap Aura enabled.", "Success") end
-	elseif not silent then
-		createNotification("Slap Aura", "Slap Aura disabled.")
+	else
+		Ticker.Remove("slapaura")
+		if not silent then createNotification("Slap Aura", "Slap Aura disabled.") end
 	end
 end
 
-function Combat.ShowGloveTpSlapWarning(message)
-	local now = os.clock()
-	if now - Combat.LastGloveTpSlapWarning < 1.5 then return end
-	Combat.LastGloveTpSlapWarning = now
-	createNotification("Glove TP Slap", message, "Warning")
+function Combat.SetSlapAuraSpeed(mode)
+	Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.28 or 0.5
+	if Combat.SlapAuraEnabled then
+		Ticker.Remove("slapaura")
+		Combat.SetSlapAura(true, true)
+	end
 end
 
 function Combat.IsEquippedGloveTool(tool)
 	local character = player.Character
 	if not character or not tool or not tool:IsA("Tool") or tool.Parent ~= character then return false end
 	if Combat.IsKnownItemToolName(tool.Name) then return false end
-	local toolName = Utility.NormalizeName(tool.Name)
+	local toolName = normalizeName(tool.Name)
 	if string.find(toolName, "glove") or string.find(toolName, "slap") then return true end
 	for _, object in ipairs(tool:GetDescendants()) do
-		local objectName = Utility.NormalizeName(object.Name)
+		local objectName = normalizeName(object.Name)
 		if string.find(objectName, "glove") or string.find(objectName, "slap") then return true end
 	end
 	for _, object in ipairs(tool:GetDescendants()) do
@@ -4043,120 +3363,11 @@ function Combat.IsEquippedGloveTool(tool)
 	return false
 end
 
-function Combat.GetNearestGloveTpSlapRoot(originPosition)
-	local nearestRoot = nil
-	local nearestDistance = math.huge
-	for _, targetPlayer in ipairs(Players:GetPlayers()) do
-		local _, humanoid, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
-		if humanoid and targetRoot then
-			local distance = (originPosition - targetRoot.Position).Magnitude
-			if distance < nearestDistance then
-				nearestDistance = distance
-				nearestRoot = targetRoot
-			end
-		end
-	end
-	return nearestRoot
-end
-
-function Combat.DetachGloveTpSlapJoints(character, tool)
-	local records = {}
-	if not character or not tool then return records end
-	for _, object in ipairs(character:GetDescendants()) do
-		if object:IsA("JointInstance") or object:IsA("WeldConstraint") then
-			local okPart0, part0 = pcall(function() return object.Part0 end)
-			local okPart1, part1 = pcall(function() return object.Part1 end)
-			part0 = okPart0 and part0 or nil
-			part1 = okPart1 and part1 or nil
-			local part0InTool = part0 and part0:IsDescendantOf(tool)
-			local part1InTool = part1 and part1:IsDescendantOf(tool)
-			if part0InTool ~= part1InTool then
-				local record = { Joint = object, Part0 = part0, Part1 = part1, Enabled = nil, UsedEnabled = false }
-				local okEnabled, enabled = pcall(function() return object.Enabled end)
-				if okEnabled then
-					record.Enabled = enabled
-					record.UsedEnabled = pcall(function() object.Enabled = false end)
-				end
-				if not record.UsedEnabled then
-					pcall(function() object.Part0 = nil end)
-					pcall(function() object.Part1 = nil end)
-				end
-				table.insert(records, record)
-			end
-		end
-	end
-	return records
-end
-
-function Combat.RestoreGloveTpSlapJoints(records)
-	for _, record in ipairs(records) do
-		local joint = record.Joint
-		if joint and joint.Parent then
-			if record.UsedEnabled then
-				pcall(function() joint.Enabled = record.Enabled end)
-			else
-				pcall(function() joint.Part0 = record.Part0 end)
-				pcall(function() joint.Part1 = record.Part1 end)
-			end
-		end
-	end
-	if Settings and Settings.OnControlChanged then Settings.OnControlChanged() end
-end
-
-function Combat.PrepareGloveTpSlapParts(parts, root)
-	local partStates = {}
-	local rootCFrame = root and root.CFrame or nil
-	for _, part in ipairs(parts) do
-		if part:IsA("BasePart") then
-			table.insert(partStates, {
-				Part = part, CFrame = part.CFrame,
-				RootOffset = rootCFrame and rootCFrame:ToObjectSpace(part.CFrame) or nil,
-				Anchored = part.Anchored, CanCollide = part.CanCollide
-			})
-			part.Anchored = true
-			part.CanCollide = false
-			part.AssemblyLinearVelocity = Vector3.zero
-			part.AssemblyAngularVelocity = Vector3.zero
-		end
-	end
-	return partStates
-end
-
-function Combat.RestoreGloveTpSlapParts(partStates, root)
-	for _, state in ipairs(partStates) do
-		local part = state.Part
-		if part and part.Parent then
-			if root and root.Parent and state.RootOffset then
-				part.CFrame = root.CFrame * state.RootOffset
-			else
-				part.CFrame = state.CFrame
-			end
-			part.Anchored = state.Anchored
-			part.CanCollide = state.CanCollide
-			part.AssemblyLinearVelocity = Vector3.zero
-			part.AssemblyAngularVelocity = Vector3.zero
-		end
-	end
-end
-
-function Combat.GetGloveTpSlapCenterCFrame(parts)
-	local totalPosition = Vector3.zero
-	local count = 0
-	for _, part in ipairs(parts) do
-		if part:IsA("BasePart") then
-			totalPosition += part.Position
-			count += 1
-		end
-	end
-	if count == 0 then return nil end
-	return CFrame.new(totalPosition / count)
-end
-
 function Combat.TeleportToNearestPlayerOnGloveSlap(tool)
 	local now = os.clock()
 	if Combat.GloveTpSlapBusy or now - Combat.LastGloveTpSlap < Combat.GloveTpSlapDebounce then return end
 	if not Combat.IsEquippedGloveTool(tool) then
-		Combat.ShowGloveTpSlapWarning("Equip a glove before using Glove TP Slap.")
+		createNotification("Glove TP Slap", "Equip a glove first.", "Warning")
 		return
 	end
 	Combat.GloveTpSlapBusy = true
@@ -4214,18 +3425,18 @@ function Combat.RefreshGloveTpSlapHooks()
 end
 
 function Combat.StartGloveTpSlap()
-	ContextActionService:BindActionAtPriority(Combat.GloveTpSlapActionName, function(_, inputState, inputObject)
+	ContextActionService:BindActionAtPriority("GloveTpSlapClickBlock", function(_, inputState, inputObject)
 		if inputState ~= Enum.UserInputState.Begin or not Combat.GloveTpSlapEnabled or Combat.GloveTpSlapInternalActivate then
 			return Enum.ContextActionResult.Pass
 		end
 		if inputObject and inputObject.Position then
 			local playerGui = player:FindFirstChildOfClass("PlayerGui")
-			local ok, guiObjects = pcall(function()
+			local ok, objects = pcall(function()
 				return playerGui and playerGui:GetGuiObjectsAtPosition(inputObject.Position.X, inputObject.Position.Y)
 			end)
-			if ok and guiObjects then
-				for _, guiObject in ipairs(guiObjects) do
-					if isHubGuiObject(guiObject) then return Enum.ContextActionResult.Pass end
+			if ok and objects then
+				for _, object in ipairs(objects) do
+					if isHubGuiObject(object) then return Enum.ContextActionResult.Pass end
 				end
 			end
 		end
@@ -4244,7 +3455,7 @@ function Combat.StartGloveTpSlap()
 end
 
 function Combat.StopGloveTpSlap()
-	ContextActionService:UnbindAction(Combat.GloveTpSlapActionName)
+	ContextActionService:UnbindAction("GloveTpSlapClickBlock")
 	if Combat.GloveTpSlapCharacterAddedConnection then
 		Combat.GloveTpSlapCharacterAddedConnection:Disconnect()
 		Combat.GloveTpSlapCharacterAddedConnection = nil
@@ -4263,6 +3474,7 @@ function Combat.SetGloveTpSlap(state, silent)
 	end
 end
 
+-- Anti-ragdoll cage
 function Combat.CreateAntiSlapPart(folder, cframe, size)
 	local part = Instance.new("Part")
 	part.Name = "Part"
@@ -4279,11 +3491,9 @@ end
 
 function Combat.SpawnAntiSlapBox()
 	if Combat.AntiSlapBoxFolder and not Combat.AntiSlapBoxFolder.Parent then Combat.AntiSlapBoxFolder = nil end
-	if not Combat.AntiSlapEnabled or Combat.AntiSlapBoxFolder or os.clock() - Combat.LastAntiSlapBoxAt < 0.2 then return end
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not Combat.AntiSlapEnabled or Combat.AntiSlapBoxFolder then return end
+	local root = Net.GetRoot()
 	if not root then return end
-	Combat.LastAntiSlapBoxAt = os.clock()
 	local folder = Instance.new("Folder")
 	folder.Name = "Part"
 	folder.Parent = workspace
@@ -4316,9 +3526,8 @@ function Combat.IsLocalAntiSlapRagdolled(character, humanoid)
 		or state == Enum.HumanoidStateType.Swimming or state == Enum.HumanoidStateType.Seated then
 		return false
 	end
-	local ragdollStatuses = { "Ragdoll", "Ragdolled", "IsRagdolled", "IsInRagdoll", "Ragdolling" }
-	if Combat.HasStrictTruthyStatus(player, ragdollStatuses) or Combat.HasStrictTruthyStatus(character, ragdollStatuses)
-		or Combat.HasStrictTruthyStatus(humanoid, ragdollStatuses) then
+	local statuses = { "Ragdoll", "Ragdolled", "IsRagdolled" }
+	if Combat.HasTruthyStatus(player, statuses) or Combat.HasTruthyStatus(character, statuses) or Combat.HasTruthyStatus(humanoid, statuses) then
 		return true
 	end
 	if state == Enum.HumanoidStateType.Ragdoll then return true end
@@ -4330,40 +3539,25 @@ function Combat.IsLocalAntiSlapRagdolled(character, humanoid)
 	return false
 end
 
-function Combat.IsLocalAntiSlapKnockbacked(character, humanoid, root)
-	if not character or not humanoid or not root or humanoid.Health <= 0 then return false end
-	if os.clock() - Combat.AntiSlapEnabledAt < 0.75 then return false end
-	local state = humanoid:GetState()
-	local slapState = humanoid.PlatformStand or state == Enum.HumanoidStateType.Ragdoll
-		or state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.FallingDown
-		or state == Enum.HumanoidStateType.GettingUp
-	if not slapState then return false end
-	local velocity = root.AssemblyLinearVelocity or Vector3.zero
-	local horizontalVelocity = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
-	return horizontalVelocity >= 38 or math.abs(velocity.Y) >= 50
-end
-
 function Combat.UpdateAntiSlapBox(character, humanoid)
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	local isRagdolled = Combat.AntiSlapEnabled and Combat.IsLocalAntiSlapRagdolled(character, humanoid)
-	local isKnockbacked = Combat.AntiSlapEnabled and Combat.IsLocalAntiSlapKnockbacked(character, humanoid, root)
 	local now = os.clock()
 	local state = humanoid and humanoid:GetState()
 	local recovered = state == Enum.HumanoidStateType.Running or state == Enum.HumanoidStateType.RunningNoPhysics
 		or state == Enum.HumanoidStateType.Landed or state == Enum.HumanoidStateType.Climbing
 		or state == Enum.HumanoidStateType.Swimming or state == Enum.HumanoidStateType.Seated
 	if recovered then Combat.AntiSlapActiveUntil = 0 end
-	if not recovered and (isRagdolled or isKnockbacked) then
+	if not recovered and isRagdolled then
 		Combat.AntiSlapActiveUntil = math.max(Combat.AntiSlapActiveUntil, now + 1)
 	end
-	local shouldBox = not recovered and (isRagdolled or isKnockbacked or now < Combat.AntiSlapActiveUntil)
-	if shouldBox and (not Combat.AntiSlapWasRagdolled or (isKnockbacked and not Combat.AntiSlapBoxFolder)) then
+	local shouldBox = not recovered and (isRagdolled or now < Combat.AntiSlapActiveUntil)
+	if shouldBox then
 		Combat.SpawnAntiSlapBox()
-	elseif not shouldBox then
+	else
 		Combat.ClearAntiSlapBox()
 		Combat.AntiSlapActiveUntil = 0
 	end
-	Combat.AntiSlapWasRagdolled = shouldBox
 end
 
 function Combat.ClearAntiSlapConnections()
@@ -4374,172 +3568,91 @@ end
 function Combat.HookAntiSlapCharacter()
 	Combat.ClearAntiSlapConnections()
 	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not character or not humanoid or not root then return end
+	local humanoid = Net.GetHumanoid(character)
+	if not character or not humanoid then return end
 	Combat.ClearAntiSlapBox()
-	Combat.AntiSlapWasRagdolled = Combat.IsLocalAntiSlapRagdolled(character, humanoid)
 	Combat.AntiSlapActiveUntil = 0
 	table.insert(Combat.AntiSlapConnections, humanoid.StateChanged:Connect(function()
 		Combat.UpdateAntiSlapBox(character, humanoid)
 	end))
-	for _, statusName in ipairs({ "Ragdoll", "Ragdolled", "IsRagdolled", "IsInRagdoll", "Ragdolling" }) do
+	for _, statusName in ipairs({ "Ragdoll", "Ragdolled", "IsRagdolled" }) do
 		table.insert(Combat.AntiSlapConnections, character:GetAttributeChangedSignal(statusName):Connect(function()
 			Combat.UpdateAntiSlapBox(character, humanoid)
 		end))
 		table.insert(Combat.AntiSlapConnections, humanoid:GetAttributeChangedSignal(statusName):Connect(function()
 			Combat.UpdateAntiSlapBox(character, humanoid)
 		end))
-		table.insert(Combat.AntiSlapConnections, player:GetAttributeChangedSignal(statusName):Connect(function()
-			Combat.UpdateAntiSlapBox(character, humanoid)
-		end))
 	end
-	table.insert(Combat.AntiSlapConnections, character.DescendantAdded:Connect(function()
-		Combat.UpdateAntiSlapBox(character, humanoid)
-	end))
-	table.insert(Combat.AntiSlapConnections, character.DescendantRemoving:Connect(function()
-		task.defer(function() Combat.UpdateAntiSlapBox(character, humanoid) end)
-	end))
-	table.insert(Combat.AntiSlapConnections, RunService.Heartbeat:Connect(function()
-		if not Combat.AntiSlapEnabled or not root.Parent then
-			Combat.ClearAntiSlapBox()
-			return
-		end
-		local now = os.clock()
-		if now - Combat.LastAntiSlapCheckAt < Combat.AntiSlapCheckInterval then return end
-		Combat.LastAntiSlapCheckAt = now
-		Combat.UpdateAntiSlapBox(character, humanoid)
-	end))
 end
 
 function Combat.SetAntiSlap(state, silent)
 	Combat.AntiSlapEnabled = state == true
 	if Combat.AntiSlapEnabled then
-		Combat.AntiSlapWasRagdolled = false
 		Combat.AntiSlapEnabledAt = os.clock()
 		Combat.AntiSlapActiveUntil = 0
 		Combat.HookAntiSlapCharacter()
+		if not Ticker.Has("antislap") then
+			Ticker.Add("antislap", Combat.AntiSlapCheckInterval, function()
+				if not Combat.AntiSlapEnabled then return end
+				local character = player.Character
+				local humanoid = Net.GetHumanoid(character)
+				if not character or not humanoid then
+					Combat.ClearAntiSlapBox()
+					return
+				end
+				Combat.UpdateAntiSlapBox(character, humanoid)
+			end)
+		end
 		if not silent then createNotification("Anti-Ragdoll", "Anti-Ragdoll enabled.", "Success") end
 	else
+		Ticker.Remove("antislap")
 		Combat.ClearAntiSlapConnections()
 		Combat.ClearAntiSlapBox()
-		Combat.AntiSlapWasRagdolled = false
 		Combat.AntiSlapActiveUntil = 0
 		if not silent then createNotification("Anti-Ragdoll", "Anti-Ragdoll disabled.") end
 	end
 end
 
-function Combat.GetPlayerHumanoid(targetPlayer)
-	local character = targetPlayer.Character
-	if not character then return nil end
-	return character:FindFirstChildOfClass("Humanoid")
-end
-
-function Combat.GetValidPlayerTarget(targetPlayer)
-	if not targetPlayer or targetPlayer == player then return nil, nil, nil end
-	local character = targetPlayer.Character
-	if not character then return nil, nil, nil end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local root = character:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not root or humanoid.Health <= 0 then return nil, nil, nil end
-	if Combat.IsRagdolledTarget(character, humanoid, targetPlayer) then return nil, nil, nil end
-	return character, humanoid, root
-end
-
-function Combat.StabilizeCharacter(character, root)
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if root then
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
-	if humanoid then
-		humanoid.PlatformStand = false
-		humanoid.Sit = false
-		if humanoid:GetState() ~= Enum.HumanoidStateType.Running then
-			humanoid:ChangeState(Enum.HumanoidStateType.Running)
-		end
-	end
-end
-
-function Combat.FindStormPosition()
-	local bestPosition = nil
-	local bestDistance = math.huge
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local origin = root and root.Position or Vector3.zero
-	for _, object in ipairs(workspace:GetDescendants()) do
-		local name = normalizeName(object.Name)
-		if string.find(name, "storm") or string.find(name, "zone") or string.find(name, "circle") then
-			local cframe = nil
-			if object:IsA("BasePart") then
-				cframe = object.CFrame
-			elseif object:IsA("Model") then
-				cframe = object:GetPivot()
-			end
-			if cframe then
-				local distance = (origin - cframe.Position).Magnitude
-				if distance < bestDistance then
-					bestDistance = distance
-					bestPosition = cframe.Position
-				end
-			end
-		end
-	end
-	return bestPosition
-end
-
-function Combat.AimRootAtPosition(root, lookPosition)
-	if not root or not lookPosition then return end
-	local flatTarget = Vector3.new(lookPosition.X, root.Position.Y, lookPosition.Z)
-	if (flatTarget - root.Position).Magnitude < 1 then return end
-	root.CFrame = CFrame.lookAt(root.Position, flatTarget)
-	root.AssemblyAngularVelocity = Vector3.zero
-end
-
-function Combat.AimAtStorm(root) Combat.AimRootAtPosition(root, Combat.FindStormPosition()) end
-
+-- Player teleports
 function Combat.GetPlayerGroundCFrame(targetRoot, character, targetCharacter)
-	local excludeInstances = { character }
-	if targetCharacter then table.insert(excludeInstances, targetCharacter) end
-	local lookVector = targetRoot.CFrame.LookVector
-	local rightVector = targetRoot.CFrame.RightVector
+	local exclude = { character }
+	if targetCharacter then table.insert(exclude, targetCharacter) end
+	local look = targetRoot.CFrame.LookVector
+	local right = targetRoot.CFrame.RightVector
 	local velocity = targetRoot.AssemblyLinearVelocity or Vector3.zero
-	local horizontalVelocity = Vector3.new(velocity.X, 0, velocity.Z)
-	local predictedPosition = targetRoot.Position
-	if horizontalVelocity.Magnitude > 1 then
-		predictedPosition += horizontalVelocity.Unit * math.min(horizontalVelocity.Magnitude * 0.25, 5)
+	local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+	local predicted = targetRoot.Position
+	if horizontal.Magnitude > 1 then
+		predicted += horizontal.Unit * math.min(horizontal.Magnitude * 0.25, 5)
 	end
-	local candidatePositions = {
-		predictedPosition + (rightVector * 2.2), predictedPosition - (rightVector * 2.2),
-		predictedPosition - (lookVector * 2), predictedPosition + (lookVector * 1.5), predictedPosition,
-		targetRoot.Position + (rightVector * 2), targetRoot.Position - (rightVector * 2), targetRoot.Position
+	local candidates = {
+		predicted + (right * 2.2), predicted - (right * 2.2), predicted - (look * 2),
+		predicted + (look * 1.5), predicted, targetRoot.Position + (right * 2), targetRoot.Position,
 	}
-	for _, candidatePosition in ipairs(candidatePositions) do
-		local groundCFrame = Teleport.GetGroundCFrame(candidatePosition, excludeInstances, true)
-		if (groundCFrame.Position - targetRoot.Position).Magnitude <= 7 then return groundCFrame end
+	for _, candidate in ipairs(candidates) do
+		local ground = Teleport.GetGroundCFrame(candidate, exclude, true)
+		if (ground.Position - targetRoot.Position).Magnitude <= 7 then return ground end
 	end
-	return Teleport.GetGroundCFrame(targetRoot.Position, excludeInstances, true)
+	return Teleport.GetGroundCFrame(targetRoot.Position, exclude, true)
 end
 
 function Combat.TeleportToPlayer(targetPlayer)
 	if not Teleport.CanTeleport() then return false end
-	local character, root = Wait.ForCharacter(player, 5)
+	local character, root = Net.WaitForStable(0.4)
+	if not character or not root then
+		character, root = Wait.ForCharacter(5)
+	end
 	local targetCharacter, _, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
 	if not character or not root then
 		createNotification("Players", "Could not find your character.", "Error")
 		return false
 	end
 	if not targetRoot then
-		createNotification("Players", "Target player is unavailable or ragdolled.", "Warning")
+		createNotification("Players", "Target unavailable.", "Warning")
 		return false
 	end
 	local targetCFrame = Combat.GetPlayerGroundCFrame(targetRoot, character, targetCharacter)
-	Combat.StabilizeCharacter(character, root)
-	Teleport.MoveRoot(root, targetCFrame)
-	Combat.StabilizeCharacter(character, root)
-	task.delay(0.15, function()
-		if character.Parent and root.Parent then Combat.StabilizeCharacter(character, root) end
-	end)
+	Net.Teleport(root, targetCFrame)
 	Teleport.AddStrike()
 	Teleport.StartFBlock()
 	createNotification("Players", "Teleported to " .. targetPlayer.Name)
@@ -4547,51 +3660,44 @@ function Combat.TeleportToPlayer(targetPlayer)
 end
 
 function Combat.TeleportToLowestHealthPlayer()
-	local lowestPlayer = nil
-	local lowestHealth = math.huge
+	local lowest, lowestHealth = nil, math.huge
 	for _, targetPlayer in ipairs(Players:GetPlayers()) do
 		local _, humanoid, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
 		if humanoid and targetRoot and humanoid.Health < lowestHealth then
 			lowestHealth = humanoid.Health
-			lowestPlayer = targetPlayer
+			lowest = targetPlayer
 		end
 	end
-	if lowestPlayer then
-		Combat.TeleportToPlayer(lowestPlayer)
+	if lowest then
+		Combat.TeleportToPlayer(lowest)
 	else
-		createNotification("Players", "No valid lowest health player found.")
+		createNotification("Players", "No valid target.")
 	end
 end
 
 function Combat.TeleportToNearestPlayer()
-	local _, root = Wait.ForCharacter(player, 5)
+	local root = Net.GetRoot()
 	if not root then
 		createNotification("Players", "Could not find your character.", "Error")
 		return false
 	end
-	local nearestPlayer = nil
-	local nearestDistance = math.huge
+	local nearest, nearestDistance = nil, math.huge
 	for _, targetPlayer in ipairs(Players:GetPlayers()) do
 		local _, humanoid, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
 		if humanoid and targetRoot then
 			local distance = (root.Position - targetRoot.Position).Magnitude
 			if distance < nearestDistance then
 				nearestDistance = distance
-				nearestPlayer = targetPlayer
+				nearest = targetPlayer
 			end
 		end
 	end
-	if nearestPlayer then return Combat.TeleportToPlayer(nearestPlayer) end
-	createNotification("Players", "No valid nearest player found.")
+	if nearest then return Combat.TeleportToPlayer(nearest) end
+	createNotification("Players", "No valid nearest player.")
 	return false
 end
 
-function Combat.SetHitboxSize(newSize)
-	Combat.HitboxSize = math.clamp(newSize, Combat.HitboxMinSize, Combat.HitboxMaxSize)
-	if Combat.HitboxExpanded then Combat.RefreshHitboxes() end
-	if Settings and Settings.OnControlChanged then Settings.OnControlChanged() end
-end
-
+-- Glove size
 function Combat.GetGloveParts(tool)
 	local parts = {}
 	if not tool then return parts end
@@ -4616,8 +3722,8 @@ function Combat.RestoreGloveSize()
 	for part, original in pairs(Combat.GloveSizeOriginals) do
 		if part and part.Parent and original then
 			pcall(function() part.Size = original.Size end)
-			for mesh, originalScale in pairs(original.Meshes or {}) do
-				if mesh and mesh.Parent then pcall(function() mesh.Scale = originalScale end) end
+			for mesh, scale in pairs(original.Meshes or {}) do
+				if mesh and mesh.Parent then pcall(function() mesh.Scale = scale end) end
 			end
 		end
 	end
@@ -4637,10 +3743,8 @@ function Combat.ApplyGloveSize()
 		local original = Combat.GloveSizeOriginals[part]
 		if original then
 			pcall(function() part.Size = original.Size * Combat.GloveSizeScale end)
-			for mesh, originalScale in pairs(original.Meshes or {}) do
-				if mesh and mesh.Parent then
-					pcall(function() mesh.Scale = originalScale * Combat.GloveSizeScale end)
-				end
+			for mesh, meshScale in pairs(original.Meshes or {}) do
+				if mesh and mesh.Parent then pcall(function() mesh.Scale = meshScale * Combat.GloveSizeScale end) end
 			end
 		end
 	end
@@ -4648,13 +3752,12 @@ function Combat.ApplyGloveSize()
 end
 
 function Combat.SetGloveSizeScale(newScale, showNotification)
-	local steppedScale = math.floor((newScale / Combat.GloveSizeStep) + 0.5) * Combat.GloveSizeStep
-	Combat.GloveSizeScale = math.clamp(steppedScale, Combat.GloveSizeMin, Combat.GloveSizeMax)
+	local stepped = math.floor((newScale / Combat.GloveSizeStep) + 0.5) * Combat.GloveSizeStep
+	Combat.GloveSizeScale = math.clamp(stepped, Combat.GloveSizeMin, Combat.GloveSizeMax)
 	local applied = Combat.ApplyGloveSize()
 	if showNotification and not applied then
-		createNotification("Glove Size", "Equip your glove first, then adjust the slider.", "Warning")
+		createNotification("Glove Size", "Equip your glove first.", "Warning")
 	end
-	if Settings and Settings.OnControlChanged then Settings.OnControlChanged() end
 end
 
 function Combat.ClearGloveSizeHooks()
@@ -4695,18 +3798,19 @@ end
 
 Combat.RefreshGloveSizeHooks()
 
+--==================================================================
+-- Anti module
+--==================================================================
 Anti = {
-	HideUnderMapEnabled = false, StaffEnabled = false, AcidLavaEnabled = false, AcidLavaParts = {},
-	AntiAcidEnabled = false, AntiLavaEnabled = false, AntiCubeOfDeathEnabled = false,
-	RemoveZoneEffectEnabled = false, DeleteAllSeatsEnabled = false, ZoneCenterPushEnabled = false,
-	ZoneCenterPushForce = 1, StaffConnections = {},
+	HideUnderMapEnabled = false, StaffEnabled = false, StaffNotifyOnly = false,
+	AntiAcidEnabled = false, AntiLavaEnabled = false, AcidLavaEnabled = false, AcidLavaParts = {},
+	AntiCubeOfDeathEnabled = false, RemoveZoneEffectEnabled = false, DeleteAllSeatsEnabled = false,
+	ZoneCenterPushEnabled = false, ZoneCenterPushForce = 1, StaffConnections = {},
 	StaffKeywords = {
-		"record", "recording", "rec", "clip", "proof", "evidence", "caught", "exposed", "screen record",
-		"screenrec", "screenshot", "screen shot", "ss", "video", "vid", "obs", "shadowplay", "geforce",
-		"nvidia", "stream", "streaming", "live", "staff", "admin", "mod", "moderator", "report", "reported",
-		"ticket", "discord", "grava", "gravando", "prova", "print", "aufnahme", "beweis", "enregistrer",
-		"preuve", "filmer", "registrare", "录制", "录像", "録画", "証拠"
-	}
+		"recording", "record", "screen record", "screenrec", "screenshot", "screen shot",
+		"proof", "evidence", "clip it", "caught", "exposed", "shadowplay", "geforce", "obs",
+		"staff", "moderator", "reported", "ticket", "grava", "gravando", "prova", "aufnahme", "beweis",
+	},
 }
 
 function Anti.EnableAcidLava()
@@ -4742,8 +3846,16 @@ function Anti.DisableAcidLava()
 			part.CanCollide = false
 			part.CanTouch = false
 			part.CanQuery = false
-			part.Transparency = 1
 		end
+	end
+end
+
+function Anti.SetAcidLava(state)
+	if state then
+		createNotification("Anti-Acid & Lava", "Enabled " .. tostring(Anti.EnableAcidLava()) .. " covers.", "Success")
+	else
+		Anti.DisableAcidLava()
+		createNotification("Anti-Acid & Lava", "Disabled.")
 	end
 end
 
@@ -4753,9 +3865,9 @@ function Anti.ClearStaffConnections()
 end
 
 function Anti.GetStaffKeyword(message)
-	local lowerMessage = string.lower(tostring(message or ""))
+	local lower = string.lower(tostring(message or ""))
 	for _, keyword in ipairs(Anti.StaffKeywords) do
-		if string.find(lowerMessage, string.lower(tostring(keyword)), 1, true) then return keyword end
+		if string.find(lower, keyword, 1, true) then return keyword end
 	end
 	return nil
 end
@@ -4764,7 +3876,17 @@ function Anti.HandleStaffChat(speaker, message)
 	if not Anti.StaffEnabled or speaker == player then return end
 	local keyword = Anti.GetStaffKeyword(message)
 	if not keyword then return end
-	player:Kick("Anti-Staff detected chat from " .. (speaker and speaker.Name or "Unknown") .. ": " .. tostring(message) .. " [" .. tostring(keyword) .. "]")
+	local text = "Staff signal from " .. (speaker and speaker.Name or "?") .. ": " .. tostring(message)
+	if Anti.StaffNotifyOnly then
+		createNotification("Anti-Staff", text, "Warning", nil, 5, true)
+		return
+	end
+	createNotification("Anti-Staff", text .. " — leaving in 1.5s.", "Warning", nil, 5, true)
+	-- deferred so the kick can never land mid-teleport
+	task.delay(1.5, function()
+		if not Anti.StaffEnabled or Anti.StaffNotifyOnly then return end
+		pcall(function() player:Kick("Anti-Staff [" .. keyword .. "] " .. text) end)
+	end)
 end
 
 function Anti.HookStaffPlayer(targetPlayer)
@@ -4779,122 +3901,220 @@ function Anti.SetStaffEnabled(state, silent)
 	Anti.ClearStaffConnections()
 	if Anti.StaffEnabled then
 		for _, targetPlayer in ipairs(Players:GetPlayers()) do Anti.HookStaffPlayer(targetPlayer) end
-		table.insert(Anti.StaffConnections, Players.PlayerAdded:Connect(function(targetPlayer) Anti.HookStaffPlayer(targetPlayer) end))
+		table.insert(Anti.StaffConnections, Players.PlayerAdded:Connect(function(targetPlayer)
+			Anti.HookStaffPlayer(targetPlayer)
+		end))
 		if not silent then createNotification("Anti-Staff", "Anti-Staff enabled.", "Success") end
 	elseif not silent then
 		createNotification("Anti-Staff", "Anti-Staff disabled.")
 	end
 end
 
-function Anti.GetLocalRoot()
-	local _, root = Wait.ForCharacter(player, 5)
-	return root
-end
-
 function Anti.GetGroundReturnCFrame(root)
-	local platform = UnderMapSafetyPlatform
 	local character = player.Character
-	local returnX = root.Position.X
-	local returnZ = root.Position.Z
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
-	local excludeInstances = {}
-	if character then table.insert(excludeInstances, character) end
-	if platform then table.insert(excludeInstances, platform) end
-	params.FilterDescendantsInstances = excludeInstances
-	local result = workspace:Raycast(Vector3.new(returnX, 320, returnZ), Vector3.new(0, -520, 0), params)
+	local exclude = {}
+	if character then table.insert(exclude, character) end
+	if UnderMapPlatform then table.insert(exclude, UnderMapPlatform) end
+	params.FilterDescendantsInstances = exclude
+	local result = workspace:Raycast(Vector3.new(root.Position.X, 320, root.Position.Z), Vector3.new(0, -520, 0), params)
 	if result and result.Position.Y > -80 and result.Position.Y < 260 then
-		return CFrame.new(returnX, result.Position.Y + UNDER_MAP_SAFE_OFFSET, returnZ)
+		return CFrame.new(root.Position.X, result.Position.Y + UNDER_MAP_OFFSET, root.Position.Z)
 	end
-	return CFrame.new(returnX, 30 + UNDER_MAP_SAFE_OFFSET, returnZ)
+	return CFrame.new(root.Position.X, 30 + UNDER_MAP_OFFSET, root.Position.Z)
 end
 
 function Anti.SetHideUnderMap(state, silent)
-	local root = Anti.GetLocalRoot()
+	local root = Net.GetRoot()
 	if not root then
 		if not silent then createNotification("Hide under map", "Could not find your character.", "Error") end
 		return
 	end
 	if state and movementSave then
-		if not silent then createNotification("Hide under map", "Wait until the current auto collect movement lock ends.", "Warning") end
+		if not silent then createNotification("Hide under map", "Wait for the movement lock to end.", "Warning") end
 		task.defer(function() if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(false, false) end end)
 		return
 	end
-	if state and not Teleport.CanPassStabilityGate() then
-		task.defer(function() if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(false, false) end end)
-		return
-	end
-	local targetCFrame = nil
+	local target
 	if state then
-		local platform = ensureUnderMapSafetyPlatform()
+		local platform = ensureUnderMapPlatform()
 		platform.CanCollide = true
-		platform.CanTouch = false
-		platform.CanQuery = false
 		Anti.HideUnderMapEnabled = true
-		targetCFrame = CFrame.new(root.Position.X, platform.Position.Y + (platform.Size.Y * 0.5) + UNDER_MAP_SAFE_OFFSET, root.Position.Z)
+		target = CFrame.new(root.Position.X, platform.Position.Y + (platform.Size.Y * 0.5) + UNDER_MAP_OFFSET, root.Position.Z)
 		if not silent then createNotification("Hide under map", "Moved under the map.", "Success") end
 	else
-		local platform = UnderMapSafetyPlatform
+		local platform = UnderMapPlatform
 		Anti.HideUnderMapEnabled = false
-		targetCFrame = Anti.GetGroundReturnCFrame(root)
-		if not silent then createNotification("Hide under map", "Moved back above ground.", "Info") end
+		target = Anti.GetGroundReturnCFrame(root)
+		if not silent then createNotification("Hide under map", "Moved above ground.", "Info") end
 		if platform and platform.Parent then
 			platform.CanCollide = false
 			platform.CanTouch = false
 			platform.CanQuery = false
 		end
 	end
-	Teleport.MoveRoot(root, targetCFrame)
+	Net.Teleport(root, target)
 end
 
-function Combat.SetupPlayerHitboxRefresh(otherPlayer)
-	if not otherPlayer or otherPlayer == player then return end
-	Combat.HitboxCharacterConnections = Combat.HitboxCharacterConnections or {}
-	Combat.HitboxStatusConnections = Combat.HitboxStatusConnections or {}
-	Combat.ClearPlayerHitboxRefresh(otherPlayer)
-	local function hookCharacter(character)
-		if not character then return end
-		Combat.HookPlayerHitboxStatus(otherPlayer, character)
-		task.delay(0.25, function() Combat.RefreshPlayerHitboxForRagdoll(otherPlayer) end)
+-- Acid: only folders that actually hold acid/lava/poison parts
+local DANGER_NAMES = { acid = true, lava = true, poison = true, toxic = true, magma = true }
+local SAFE_FOLDERS = {
+	Colliders = true, Effects = true, IgnoreList = true, InteractableEvents = true, Items = true,
+	Map = true, MapBounds = true, Shipments = true, Lobby = true, Halloween = true, SoundRegions = true,
+	Part = true, ["Rubbled Remains"] = true,
+}
+
+function Anti.IsDangerFolder(object)
+	if not object:IsA("Folder") or SAFE_FOLDERS[object.Name] then return false end
+	local name = string.lower(object.Name)
+	if DANGER_NAMES[name] then return true end
+	for _, child in ipairs(object:GetChildren()) do
+		if child:IsA("BasePart") and DANGER_NAMES[string.lower(child.Name)] then return true end
 	end
-	Combat.HitboxCharacterConnections[otherPlayer] = otherPlayer.CharacterAdded:Connect(hookCharacter)
-	if otherPlayer.Character then hookCharacter(otherPlayer.Character) end
+	return false
 end
 
-player.CharacterAdded:Connect(function()
-	task.wait(0.35)
-	if Combat.AntiSlapEnabled then Combat.HookAntiSlapCharacter() end
-end)
-
-Players.PlayerAdded:Connect(function(otherPlayer) Combat.SetupPlayerHitboxRefresh(otherPlayer) end)
-
-for _, otherPlayer in ipairs(Players:GetPlayers()) do
-	Combat.SetupPlayerHitboxRefresh(otherPlayer)
-	Combat.ResetHitbox(otherPlayer)
+function Anti.AntiAcidTick()
+	for _, object in ipairs(workspace:GetChildren()) do
+		if object:IsA("Folder") and not SAFE_FOLDERS[object.Name] and Anti.IsDangerFolder(object) then
+			for _, child in ipairs(object:GetChildren()) do child:Destroy() end
+			object:Destroy()
+		end
+	end
 end
 
-Players.PlayerRemoving:Connect(function(otherPlayer)
-	Combat.ClearPlayerHitboxRefresh(otherPlayer)
-	Combat.ResetHitbox(otherPlayer)
-	Combat.SavedHitboxes[otherPlayer] = nil
-end)
+function Anti.SetAntiAcid(state, silent)
+	Anti.AntiAcidEnabled = state == true
+	if Anti.AntiAcidEnabled then
+		if not Ticker.Has("antiacid") then Ticker.Add("antiacid", 0.6, Anti.AntiAcidTick) end
+	else
+		Ticker.Remove("antiacid")
+	end
+	if not silent then
+		createNotification("Anti Acid", Anti.AntiAcidEnabled and "Anti Acid enabled." or "Anti Acid disabled.", Anti.AntiAcidEnabled and "Success" or "Info")
+	end
+end
 
-pcall(function()
-	WindUI:AddTheme({ Name = "《《Neon Orchid》》", Toggle = "#33C759", Accent = "#CC33FF", Outline = "#FF66DD", Text = "#FFF5FB", PlaceholderText = "#D4A0C6", Background = "#180D18", Dialog = "#241524", Icon = "#FF99DD" })
-	WindUI:AddTheme({ Name = "《《¿?¿?》》", Toggle = "#33C759", Accent = "#6644CC", Outline = "#8866EE", Text = "#E6E0F8", PlaceholderText = "#8878B0", Background = "#06040E", Dialog = "#0E0A1A", Icon = "#6644CC" })
-	WindUI:AddTheme({ Name = "☆☆☆☆", Toggle = "#33C759", Accent = "#FF6B35", Outline = "#FF9966", Text = "#FFF4EE", PlaceholderText = "#D4A888", Background = "#140A06", Dialog = "#22120A", Icon = "#FF6B35" })
-	WindUI:AddTheme({ Name = "Matrix", Toggle = "#33C759", Accent = "#00FF41", Outline = "#33FF66", Text = "#E0FFE8", PlaceholderText = "#66CC77", Background = "#000A02", Dialog = "#001405", Icon = "#00FF41" })
-	WindUI:AddTheme({ Name = "《《Cyber Lime》》", Toggle = "#33C759", Accent = "#B6FF00", Outline = "#D4FF66", Text = "#F4FFE0", PlaceholderText = "#A8CC77", Background = "#0A0E00", Dialog = "#141C00", Icon = "#B6FF00" })
-	WindUI:AddTheme({ Name = "《《OPTIMISED TERMINAL》》", Toggle = "#33C759", Accent = "#39FF14", Outline = "#7CFF66", Text = "#F0FFF0", PlaceholderText = "#88CC88", Background = "#020A02", Dialog = "#041404", Icon = "#39FF14" })
-end)
+function Anti.SetAntiLava(state, silent)
+	Anti.AntiLavaEnabled = state == true
+	if Anti.AntiLavaEnabled then
+		if not Ticker.Has("antilava") then
+			Ticker.Add("antilava", 0.7, function()
+				local map = workspace:FindFirstChild("Map") or workspace
+				for _, object in ipairs(map:GetDescendants()) do
+					if object:IsA("BasePart") and object.Name == "Lava" then object:Destroy() end
+				end
+			end)
+		end
+	else
+		Ticker.Remove("antilava")
+	end
+	if not silent then
+		createNotification("Anti Lava", Anti.AntiLavaEnabled and "Anti Lava enabled." or "Anti Lava disabled.", Anti.AntiLavaEnabled and "Success" or "Info")
+	end
+end
 
+function Anti.SetAntiCubeOfDeath(state, silent)
+	Anti.AntiCubeOfDeathEnabled = state == true
+	if Anti.AntiCubeOfDeathEnabled then
+		if not Ticker.Has("antideath") then
+			Ticker.Add("antideath", 0.7, function()
+				local rubble = workspace:FindFirstChild("Rubbled Remains")
+				if not rubble then return end
+				for _, object in ipairs(rubble:GetDescendants()) do
+					if object.Name == "Cube of Death" or object.Name == "Death" then object:Destroy() end
+				end
+			end)
+		end
+	else
+		Ticker.Remove("antideath")
+	end
+	if not silent then
+		createNotification("Anti Cube of Death", Anti.AntiCubeOfDeathEnabled and "Enabled." or "Disabled.", "Info")
+	end
+end
+
+function Anti.SetRemoveZoneEffect(state, silent)
+	Anti.RemoveZoneEffectEnabled = state == true
+	if Anti.RemoveZoneEffectEnabled then
+		if not Ticker.Has("antizonefx") then
+			Ticker.Add("antizonefx", 2, function()
+				for _, object in ipairs(workspace:GetDescendants()) do
+					if object.Name == "ZoneEffects" then object:Destroy() end
+				end
+			end)
+		end
+	else
+		Ticker.Remove("antizonefx")
+	end
+	if not silent then
+		createNotification("Remove Zone Effect", Anti.RemoveZoneEffectEnabled and "Enabled." or "Disabled.", "Info")
+	end
+end
+
+function Anti.SetDeleteAllSeats(state, silent)
+	Anti.DeleteAllSeatsEnabled = state == true
+	if Anti.DeleteAllSeatsEnabled then
+		if not Ticker.Has("antiseats") then
+			Ticker.Add("antiseats", 3, function()
+				for _, object in ipairs(workspace:GetDescendants()) do
+					if object:IsA("Seat") or object:IsA("VehicleSeat") then object:Destroy() end
+				end
+			end)
+		end
+	else
+		Ticker.Remove("antiseats")
+	end
+	if not silent then
+		createNotification("Delete All Seats", Anti.DeleteAllSeatsEnabled and "Enabled." or "Disabled.", "Info")
+	end
+end
+
+function Anti.SetZoneCenterPush(state, silent)
+	Anti.ZoneCenterPushEnabled = state == true
+	if Anti.ZoneCenterPushEnabled then
+		if not workspace:FindFirstChild("Zone1", true) then
+			Anti.ZoneCenterPushEnabled = false
+			createNotification("Zone Center Push", "Zone1 not found.", "Warning")
+			if UI.ToggleRefs.ZoneCenterPush then UI.ToggleRefs.ZoneCenterPush.Set(false, false) end
+			return
+		end
+		if not Ticker.Has("zonepush") then
+			Ticker.Add("zonepush", 0.1, function()
+				local zone = workspace:FindFirstChild("Zone1", true)
+				local character = player.Character
+				local humanoid = Net.GetHumanoid(character)
+				local root = character and character:FindFirstChild("HumanoidRootPart")
+				if not zone or not humanoid or not root or humanoid.Health <= 0 then return end
+				if character:GetAttribute("inZone") ~= true then return end
+				local offset = zone.Position - root.Position
+				local direction = Vector3.new(offset.X, 0, offset.Z)
+				if direction.Magnitude < 0.1 then return end
+				direction = direction.Unit
+				local speed = math.min(Anti.ZoneCenterPushForce * 0.5, 70)
+				local velocity = root.AssemblyLinearVelocity
+				root.AssemblyLinearVelocity = Vector3.new(direction.X * speed, velocity.Y, direction.Z * speed)
+			end)
+		end
+		if not silent then createNotification("Zone Center Push", "Enabled. Force starts at 1.", "Success") end
+	else
+		Ticker.Remove("zonepush")
+		if not silent then createNotification("Zone Center Push", "Disabled.") end
+	end
+end
+
+function Anti.SetZoneCenterPushForce(value)
+	Anti.ZoneCenterPushForce = tonumber(value) or 1
+end
+
+--==================================================================
+-- Preferences
+--==================================================================
 local PREFERENCES_FOLDER = "SVCLUTCHER_HUB"
 local PREFERENCES_FILE = PREFERENCES_FOLDER .. "/preferences.json"
-local PREFERENCES_FALLBACK_FILE = PREFERENCES_FOLDER .. "_preferences.json"
-local Preferences = {
-	Toggles = {}, Sliders = {}, Dropdowns = {}, Inputs = {},
-	Theme = "Matrix", TeleportMenuOpen = false, TeleportMenuTab = "Items"
-}
+local PREFERENCES_FALLBACK = PREFERENCES_FOLDER .. "_preferences.json"
+local Preferences = { Toggles = {}, Sliders = {}, Dropdowns = {}, Inputs = {}, Theme = "Matrix", TeleportMenuOpen = false, TeleportMenuTab = "Items" }
 local preferencesSaveQueued = false
 
 local function ensurePreferenceTables()
@@ -4903,7 +4123,6 @@ local function ensurePreferenceTables()
 	if type(Preferences.Dropdowns) ~= "table" then Preferences.Dropdowns = {} end
 	if type(Preferences.Inputs) ~= "table" then Preferences.Inputs = {} end
 	if type(Preferences.Theme) ~= "string" or Preferences.Theme == "" then Preferences.Theme = "Matrix" end
-	if type(Preferences.TeleportMenuTab) ~= "string" or Preferences.TeleportMenuTab == "" then Preferences.TeleportMenuTab = "Items" end
 	if Preferences.TeleportMenuTab ~= "Items" and Preferences.TeleportMenuTab ~= "Players" and Preferences.TeleportMenuTab ~= "Locations" then
 		Preferences.TeleportMenuTab = "Items"
 	end
@@ -4912,7 +4131,7 @@ end
 local function loadPreferences()
 	if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
 	local encoded = nil
-	for _, fileName in ipairs({ PREFERENCES_FILE, PREFERENCES_FALLBACK_FILE }) do
+	for _, fileName in ipairs({ PREFERENCES_FILE, PREFERENCES_FALLBACK }) do
 		local ok, exists = pcall(isfile, fileName)
 		if ok and exists then
 			local readOk, contents = pcall(readfile, fileName)
@@ -4926,9 +4145,7 @@ local function loadPreferences()
 	local decodeOk, decoded = pcall(function() return HttpService:JSONDecode(encoded) end)
 	if decodeOk and type(decoded) == "table" then
 		for key, value in pairs(decoded) do
-			if Preferences[key] == nil or type(Preferences[key]) == type(value) then
-				Preferences[key] = value
-			end
+			if Preferences[key] == nil or type(Preferences[key]) == type(value) then Preferences[key] = value end
 		end
 	end
 	ensurePreferenceTables()
@@ -4941,23 +4158,23 @@ local function savePreferences()
 	local saved = false
 	local ok = pcall(function()
 		if type(makefolder) == "function" then
-			local folderReady = false
+			local ready = false
 			if type(isfolder) == "function" then
 				local existsOk, exists = pcall(isfolder, PREFERENCES_FOLDER)
-				folderReady = existsOk and exists == true
+				ready = existsOk and exists == true
 			end
-			if not folderReady then pcall(makefolder, PREFERENCES_FOLDER) end
+			if not ready then pcall(makefolder, PREFERENCES_FOLDER) end
 		end
 		writefile(PREFERENCES_FILE, encoded)
 		saved = true
 	end)
-	if not ok or not saved then pcall(function() writefile(PREFERENCES_FALLBACK_FILE, encoded) end) end
+	if not ok or not saved then pcall(function() writefile(PREFERENCES_FALLBACK, encoded) end) end
 end
 
 local function queueSavePreferences()
 	if preferencesSaveQueued then return end
 	preferencesSaveQueued = true
-	task.delay(0.25, function()
+	task.delay(0.3, function()
 		preferencesSaveQueued = false
 		savePreferences()
 	end)
@@ -4976,9 +4193,9 @@ end
 local function getSavedDropdown(key, defaultValue, values)
 	local saved = Preferences.Dropdowns[key]
 	if saved ~= nil then
-		local savedText = tostring(saved)
+		local text = tostring(saved)
 		for _, value in ipairs(values or {}) do
-			if tostring(value) == savedText then return saved end
+			if tostring(value) == text then return saved end
 		end
 	end
 	return defaultValue
@@ -5016,10 +4233,6 @@ function Teleport.GetCustomFLockDuration(defaultDuration)
 		return Teleport.GetCustomSettingValue("CustomFLock") or Teleport.DefaultPostFLock
 	end
 	return tonumber(defaultDuration) or Teleport.PostFLock or Teleport.DefaultPostFLock
-end
-
-function Teleport.GetEarlyAutoCollectResumeDelay()
-	return (Teleport.GetCustomFLockDuration(10) or 10) + 1
 end
 
 function Teleport.ApplyCustomSettings()
@@ -5063,116 +4276,59 @@ end
 
 Teleport.ApplyCustomSettings()
 
-function Teleport.WaitForFullGameLoad()
-	if not game:IsLoaded() then game.Loaded:Wait() end
-	local character = Wait.ForCharacter(player, 15)
-	if character then
-		Wait.ForChild(character, "Humanoid", 15)
-	end
-	for _ = 1, 60 do
-		if workspace.CurrentCamera then break end
-		task.wait(0.2)
-	end
-	task.wait(1)
-end
-
 function Teleport.ReadCurrentPing()
-	local candidates = {}
-	local function addCandidate(milliseconds)
-		milliseconds = tonumber(milliseconds)
-		if milliseconds and milliseconds >= 1 and milliseconds <= 500 then table.insert(candidates, milliseconds) end
-	end
-	local function numberFromText(text)
-		if text == nil then return nil, "" end
-		local textValue = tostring(text)
-		return tonumber(textValue:match("%d+%.?%d*")), string.lower(textValue)
-	end
-	local function normalizeStatPing(value, text)
-		local number = tonumber(value)
-		local textNumber, lowerText = numberFromText(text)
-		if textNumber then number = textNumber end
-		if not number or number <= 0 then return nil end
-		if string.find(lowerText, "ms", 1, true) then return number end
-		if string.find(lowerText, "sec", 1, true) or string.match(lowerText, "%ds") then return number * 1000 end
-		if number <= 10 then return number * 1000 end
-		return number
-	end
-	local networkSamples = {}
-	if player then
-		for sampleIndex = 1, 5 do
-			local ok, rawPing = pcall(function() return player:GetNetworkPing() end)
-			local rawNumber = tonumber(rawPing)
-			if ok and rawNumber and rawNumber > 0 then
-				local milliseconds = rawNumber <= 10 and (rawNumber * 1000) or rawNumber
-				if milliseconds >= 1 and milliseconds <= 500 then table.insert(networkSamples, milliseconds) end
-			end
-			if sampleIndex < 5 then task.wait(0.04) end
+	local samples = {}
+	for _ = 1, 5 do
+		local ok, raw = pcall(function() return player:GetNetworkPing() end)
+		local number = tonumber(raw)
+		if ok and number and number > 0 then
+			local ms = number <= 10 and (number * 1000) or number
+			if ms >= 1 and ms <= 500 then table.insert(samples, ms) end
 		end
+		task.wait(0.04)
 	end
-	if #networkSamples > 0 then
-		table.sort(networkSamples)
-		addCandidate(networkSamples[math.ceil(#networkSamples / 2)])
-	end
-	local ok, stats = pcall(function() return game:GetService("Stats") end)
-	if ok and stats then
-		local network = stats:FindFirstChild("Network")
-		local serverStats = network and network:FindFirstChild("ServerStatsItem")
-		if serverStats then
-			for _, statName in ipairs({ "Data Ping", "Ping", "Server Ping" }) do
-				local statObject = serverStats:FindFirstChild(statName)
-				if statObject then
-					local valueString, value = nil, nil
-					pcall(function() valueString = statObject:GetValueString() end)
-					pcall(function() value = statObject:GetValue() end)
-					addCandidate(normalizeStatPing(value, valueString))
-				end
-			end
-		end
-	end
-	if #candidates == 0 then return nil end
-	table.sort(candidates)
-	return candidates[1]
+	if #samples == 0 then return nil end
+	table.sort(samples)
+	return samples[math.ceil(#samples / 2)]
 end
 
-function Teleport.GetOptimizedCooldownSettingsForPing(ping)
+function Teleport.GetOptimizedSettings(ping)
 	ping = tonumber(ping) or 131
-	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.5, MaxStrikes = 4 } end
-	if ping <= 130 then return { FLock = 0.2, TPDebounce = 0.3, MaxStrikes = 5 } end
-	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 4 }
-end
-
-function Teleport.ApplyAutoOptimizedCooldownSettings(ping, silent)
-	local settings = Teleport.GetOptimizedCooldownSettingsForPing(ping)
-	Teleport.SetCustomSetting("CustomStrikes", settings.MaxStrikes, true)
-	Teleport.SetCustomSetting("CustomTPDebounce", settings.TPDebounce, true)
-	Teleport.SetCustomSetting("CustomFLock", settings.FLock, true)
-	queueSavePreferences()
-	if UI.SyncCustomSettingInputVisuals then
-		UI.SyncCustomSettingInputVisuals()
-	else
-		task.defer(function() if UI.SyncCustomSettingInputVisuals then UI.SyncCustomSettingInputVisuals() end end)
-	end
-	if not silent then
-		createNotification("Cooldown settings", "Optimized for " .. tostring(math.floor((tonumber(ping) or 131) + 0.5)) .. " ms ping.", "Success")
-	end
+	if ping <= 80 then return { FLock = 0.25, TPDebounce = 0.5, MaxStrikes = 4 } end
+	if ping <= 130 then return { FLock = 0.25, TPDebounce = 0.35, MaxStrikes = 5 } end
+	return { FLock = 0.55, TPDebounce = 1, MaxStrikes = 4 }
 end
 
 function Teleport.RunAutoOptimizeCooldownSettings(silent)
-	if Teleport.AutoOptimizeCooldownApplying then
-		if not silent then createNotification("Cooldown settings", "Already checking ping.", "Info") end
-		return
-	end
+	if Teleport.AutoOptimizeCooldownApplying then return end
 	Teleport.AutoOptimizeCooldownApplying = true
 	task.spawn(function()
 		local ok, err = pcall(function()
-			Teleport.WaitForFullGameLoad()
-			Teleport.ApplyAutoOptimizedCooldownSettings(Teleport.ReadCurrentPing() or 131, silent)
+			if not game:IsLoaded() then game.Loaded:Wait() end
+			local settings = Teleport.GetOptimizedSettings(Teleport.ReadCurrentPing() or 131)
+			Teleport.SetCustomSetting("CustomStrikes", settings.MaxStrikes, true)
+			Teleport.SetCustomSetting("CustomTPDebounce", settings.TPDebounce, true)
+			Teleport.SetCustomSetting("CustomFLock", settings.FLock, true)
+			queueSavePreferences()
+			task.defer(function() if UI.SyncCustomSettingInputVisuals then UI.SyncCustomSettingInputVisuals() end end)
+			if not silent then createNotification("Cooldown settings", "Optimized for your ping.", "Success") end
 		end)
 		Teleport.AutoOptimizeCooldownApplying = false
-		if not ok then warn("[SVCLUTCHER HUB] ping optimize: " .. tostring(err)) end
+		if not ok then warn("[SVCLUTCHER] ping optimize: " .. tostring(err)) end
 	end)
-	if not silent then createNotification("Cooldown settings", "Checking ping and optimizing settings.", "Info") end
 end
+
+--==================================================================
+-- Themes
+--==================================================================
+pcall(function()
+	WindUI:AddTheme({ Name = "Neon Orchid", Toggle = "#33C759", Accent = "#CC33FF", Outline = "#FF66DD", Text = "#FFF5FB", PlaceholderText = "#D4A0C6", Background = "#180D18", Dialog = "#241524", Icon = "#FF99DD" })
+	WindUI:AddTheme({ Name = "¿?¿?", Toggle = "#33C759", Accent = "#6644CC", Outline = "#8866EE", Text = "#E6E0F8", PlaceholderText = "#8878B0", Background = "#06040E", Dialog = "#0E0A1A", Icon = "#6644CC" })
+	WindUI:AddTheme({ Name = "☆☆☆☆", Toggle = "#33C759", Accent = "#FF6B35", Outline = "#FF9966", Text = "#FFF4EE", PlaceholderText = "#D4A888", Background = "#140A06", Dialog = "#22120A", Icon = "#FF6B35" })
+	WindUI:AddTheme({ Name = "Matrix", Toggle = "#33C759", Accent = "#00FF41", Outline = "#33FF66", Text = "#E0FFE8", PlaceholderText = "#66CC77", Background = "#000A02", Dialog = "#001405", Icon = "#00FF41" })
+	WindUI:AddTheme({ Name = "Cyber Lime", Toggle = "#33C759", Accent = "#B6FF00", Outline = "#D4FF66", Text = "#F4FFE0", PlaceholderText = "#A8CC77", Background = "#0A0E00", Dialog = "#141C00", Icon = "#B6FF00" })
+	WindUI:AddTheme({ Name = "OPTIMISED TERMINAL", Toggle = "#33C759", Accent = "#39FF14", Outline = "#7CFF66", Text = "#F0FFF0", PlaceholderText = "#88CC88", Background = "#020A02", Dialog = "#041404", Icon = "#39FF14" })
+end)
 
 local WindUIWindow = WindUI:CreateWindow({
 	Title = "♡☆《《SVCLUTCHER_HUB》》☆♡",
@@ -5211,8 +4367,8 @@ end
 local function waitForStartupCharacterReady(timeout)
 	local deadline = os.clock() + (timeout or 6)
 	while os.clock() < deadline do
-		local character = player.Character
-		if character and character:FindFirstChild("HumanoidRootPart") then return true end
+		local root = Net.GetRoot()
+		if root then return true end
 		task.wait(0.1)
 	end
 	return false
@@ -5243,20 +4399,10 @@ end
 local function trySetControl(control, value)
 	if not control then return end
 	local desired = value == true
-	local function setKnownFields()
-		pcall(function() if type(control.Value) ~= "function" then control.Value = desired end end)
-		pcall(function() if type(control.State) ~= "function" then control.State = desired end end)
-		pcall(function() if type(control.Checked) ~= "function" then control.Checked = desired end end)
-		pcall(function()
-			if type(control.Options) == "table" then
-				control.Options.Value = desired
-				control.Options.Default = desired
-			end
-		end)
-	end
-	local setMethod = control.Set
-	if type(setMethod) == "function" then pcall(setMethod, control, desired) end
-	setKnownFields()
+	if type(control.Set) == "function" then pcall(control.Set, control, desired) end
+	pcall(function() if type(control.Value) ~= "function" then control.Value = desired end end)
+	pcall(function() if type(control.State) ~= "function" then control.State = desired end end)
+	pcall(function() if type(control.Checked) ~= "function" then control.Checked = desired end end)
 end
 
 local function AddButton(tab, title, desc, icon, callback)
@@ -5272,7 +4418,6 @@ local function AddToggle(tab, title, desc, default, callback, key)
 	local prefKey = key or title
 	local ref = { Value = getSavedToggle(prefKey, default), Control = nil }
 	local suppress = false
-	local suppressUntil = 0
 	local toggleReady = false
 	local syncVisual = nil
 	local toggle = tab:Toggle({
@@ -5284,7 +4429,7 @@ local function AddToggle(tab, title, desc, default, callback, key)
 		Callback = function(value)
 			if suppress or not toggleReady then return end
 			local nextValue = normalizeToggleValue(value, ref.Value)
-			if os.clock() < suppressUntil and nextValue == ref.Value then return end
+			if nextValue == ref.Value then return end
 			ref.Value = nextValue
 			Preferences.Toggles[prefKey] = ref.Value
 			queueSavePreferences()
@@ -5293,27 +4438,15 @@ local function AddToggle(tab, title, desc, default, callback, key)
 		end,
 	})
 	ref.Control = toggle
-	local function applyVisual()
+	syncVisual = function()
 		suppress = true
-		suppressUntil = os.clock() + 0.12
 		trySetControl(toggle, ref.Value)
 		suppress = false
-	end
-	local function syncActualFeatureState()
-		if not UI.GetRecommendedFeatureState then return end
-		local actual = UI.GetRecommendedFeatureState(prefKey)
-		if actual ~= nil and actual ~= ref.Value then
-			ref.Value = actual == true
-			Preferences.Toggles[prefKey] = ref.Value
-			queueSavePreferences()
-			syncVisual()
-		end
-	end
-	syncVisual = function()
-		applyVisual()
-		for _, delaySeconds in ipairs({ 0.05, 0.15, 0.35, 0.75 }) do
-			task.delay(delaySeconds, applyVisual)
-		end
+		task.delay(0.1, function()
+			suppress = true
+			trySetControl(toggle, ref.Value)
+			suppress = false
+		end)
 	end
 	task.defer(function()
 		toggleReady = true
@@ -5321,9 +4454,7 @@ local function AddToggle(tab, title, desc, default, callback, key)
 		if ref.Value then
 			task.spawn(function()
 				waitForStartupCharacterReady(6)
-				if ref.Value then safeTask(callback, true, true) end
-				task.delay(0.75, syncActualFeatureState)
-				task.delay(1.5, syncActualFeatureState)
+				if ref.Value then safeTask(callback, true) end
 			end)
 		end
 	end)
@@ -5345,9 +4476,6 @@ local function syncAllToggleVisuals()
 	for _, ref in pairs(_windToggles) do
 		if type(ref) == "table" and type(ref.Sync) == "function" then ref.Sync() end
 	end
-	for _, ref in pairs(UI.ToggleRefs) do
-		if type(ref) == "table" and type(ref.Sync) == "function" then ref.Sync() end
-	end
 end
 
 local function AddSlider(tab, title, desc, minValue, maxValue, defaultValue, step, callback, key)
@@ -5361,10 +4489,10 @@ local function AddSlider(tab, title, desc, minValue, maxValue, defaultValue, ste
 		Value = { Min = minValue, Max = maxValue, Default = savedDefault },
 		Callback = function(value)
 			if not sliderReady then return end
-			local numericValue = tonumber(value) or savedDefault
-			Preferences.Sliders[prefKey] = numericValue
+			local numeric = tonumber(value) or savedDefault
+			Preferences.Sliders[prefKey] = numeric
 			queueSavePreferences()
-			safeTask(callback, numericValue)
+			safeTask(callback, numeric)
 		end,
 	})
 	task.defer(function()
@@ -5376,19 +4504,17 @@ local function AddSlider(tab, title, desc, minValue, maxValue, defaultValue, ste
 end
 
 function UI.SetInputVisual(input, value)
-	if input and type(input.Set) == "function" then
-		pcall(function() input:Set(tostring(value or "")) end)
-	end
+	if input and type(input.Set) == "function" then pcall(function() input:Set(tostring(value or "")) end) end
 end
 
 function UI.AddInput(tab, title, desc, placeholder, callback, key)
 	local prefKey = key or title
-	local savedValue = Preferences.Inputs[prefKey]
+	local saved = Preferences.Inputs[prefKey]
 	local inputReady = false
 	local input = tab:Input({
 		Title = title,
 		Desc = desc,
-		Value = savedValue ~= nil and tostring(savedValue) or "",
+		Value = saved ~= nil and tostring(saved) or "",
 		InputIcon = "hash",
 		Type = "Input",
 		Placeholder = tostring(placeholder or ""),
@@ -5411,23 +4537,28 @@ end
 local function AddDropdown(tab, title, desc, values, defaultValue, callback, key)
 	local prefKey = key or title
 	local savedDefault = getSavedDropdown(prefKey, defaultValue, values)
-	local dropdownReady = false
+	local ready = false
 	local dropdown = tab:Dropdown({
 		Title = title,
 		Desc = desc,
 		Values = values,
 		Value = savedDefault,
 		Callback = function(value)
-			if not dropdownReady then return end
-			local selectedValue = unwrapDropdownValue(value)
-			Preferences.Dropdowns[prefKey] = selectedValue
+			if not ready then return end
+			local selected = unwrapDropdownValue(value)
+			Preferences.Dropdowns[prefKey] = selected
 			queueSavePreferences()
-			safeTask(callback, selectedValue)
+			safeTask(callback, selected)
 		end,
 	})
-	task.defer(function() dropdownReady = true end)
+	task.defer(function() ready = true end)
 	_windDropdowns[title] = dropdown
 	return dropdown
+end
+
+function Combat.SetHitboxSize(newSize)
+	Combat.HitboxSize = math.clamp(newSize, Combat.HitboxMinSize, Combat.HitboxMaxSize)
+	if Combat.HitboxExpanded then Combat.RefreshHitboxes() end
 end
 
 function Combat.SetHitboxExpanded(state)
@@ -5440,36 +4571,579 @@ function Combat.SetHitboxVisible(state)
 	Combat.RefreshHitboxes()
 end
 
-function Anti.SetAcidLava(state)
-	if state then
-		createNotification("Anti-Acid & Lava", "Enabled " .. tostring(Anti.EnableAcidLava()) .. " safety covers.", "Success")
+--==================================================================
+-- Main actions
+--==================================================================
+function Main.GetCodeGoBarn()
+	Teleport.ToLocation("Bunker", Main.CodeSearchOrigin, true)
+	Notify.Show("Code", "Searching...", "Info", nil, 2.2, true)
+	task.spawn(function()
+		local code = Wait.For(function()
+			local found = Main.GetPuzzleCode()
+			return found ~= "" and found
+		end, 3) or ""
+		Notify.Show("Code Found", code ~= "" and code or "No code found.", code ~= "" and "Success" or "Info", nil, 4, true)
+		if code ~= "" then
+			Wait.Sleep(0.2)
+			if Main.EnterBarnKeypadCode(code) then
+				Notify.Show("Barn Keypad", "Entered " .. code .. ".", "Success", nil, 3.5, true)
+			else
+				Notify.Show("Barn Keypad", "Found code, could not press every key.", "Warning", nil, 4, true)
+			end
+		end
+	end)
+end
+
+function Main.GetBarnKeypadButtonTextSafe(object) return Main.GetBarnKeypadButtonText(object) end
+
+--==================================================================
+-- Early bus jump
+--==================================================================
+UI.JumpBusExitSent = false
+UI.JumpBusTrackedObject = nil
+UI.LastSlapRoyaleTimerNumber = nil
+UI.LastSlapRoyaleTimerZeroAt = -math.huge
+UI.JumpBusSearchStartedAt = 0
+UI.JumpBusTimerSeen = false
+UI.BusSearchCache = {}
+UI.LastBusSearchAt = 0
+
+function UI.FireRemoteAction(label, remoteName, ...)
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local remote = remotes and remotes:FindFirstChild(remoteName)
+	if remote and remote:IsA("RemoteEvent") then
+		local ok, err = pcall(function(...) remote:FireServer(...) end, ...)
+		if ok then
+			createNotification(label, remoteName .. " sent.", "Success")
+			return true
+		end
+		createNotification(label, "Failed: " .. tostring(err), "Error")
+		return false
+	end
+	createNotification(label, remoteName .. " not found.", "Error")
+	return false
+end
+
+function UI.FireEarlyBusJump()
+	local success = UI.FireRemoteAction("Early Bus Jump", "BusJumping", true)
+	if success then
+		UI.JumpBusExitSent = true
+		UI.LastAutoEarlyBusJumpAt = os.clock()
+		Pickup.Block(10)
+		Teleport.AddFixedStrike(Teleport.DefaultMaxStrikes, Teleport.DefaultCooldown)
+	end
+	return success
+end
+
+function UI.RefreshJumpBusTimerWindow()
+	local number = Main.FindSlapRoyaleTimer()
+	local now = os.clock()
+	if number then
+		UI.JumpBusTimerSeen = true
+		if number <= 5 or (UI.LastSlapRoyaleTimerNumber and UI.LastSlapRoyaleTimerNumber > 0 and number <= 0) then
+			UI.LastSlapRoyaleTimerZeroAt = now
+		end
+		UI.LastSlapRoyaleTimerNumber = number
+	elseif UI.LastSlapRoyaleTimerNumber and UI.LastSlapRoyaleTimerNumber <= 5 then
+		UI.LastSlapRoyaleTimerZeroAt = now
+		UI.LastSlapRoyaleTimerNumber = nil
 	else
-		Anti.DisableAcidLava()
-		createNotification("Anti-Acid & Lava", "Disabled.")
+		UI.LastSlapRoyaleTimerNumber = nil
 	end
 end
 
+function UI.IsJumpBusDetectionActive()
+	UI.RefreshJumpBusTimerWindow()
+	if UI.JumpBusExitSent then return true end
+	if UI.JumpBusSearchActive ~= true then return false end
+	local now = os.clock()
+	if now - (UI.LastSlapRoyaleTimerZeroAt or -math.huge) <= 7 then return true end
+	return not UI.JumpBusTimerSeen and now - (UI.JumpBusSearchStartedAt or 0) <= 12
+end
+
+function UI.GetBusCandidates(rootPosition)
+	if os.clock() - (UI.LastBusSearchAt or 0) < 0.65 then return UI.BusSearchCache or {} end
+	local results = {}
+	if UI.IsJumpBusDetectionActive() and rootPosition then
+		local seen = {}
+		local ok, nearby = pcall(function()
+			return workspace:GetPartBoundsInBox(CFrame.new(rootPosition), Vector3.new(180, 130, 180))
+		end)
+		if ok then
+			for _, part in ipairs(nearby) do
+				local candidate = Teleport.GetBusCandidateFromObject(part)
+				if candidate and not seen[candidate] then
+					seen[candidate] = true
+					table.insert(results, candidate)
+				end
+			end
+		end
+	end
+	UI.BusSearchCache = results
+	UI.LastBusSearchAt = os.clock()
+	return results
+end
+
+function UI.IsPointNearObjectBounds(point, object)
+	if object:IsA("BasePart") then
+		local localPoint = object.CFrame:PointToObjectSpace(point)
+		local half = (object.Size * 0.5) + Vector3.new(14, 14, 14)
+		return math.abs(localPoint.X) <= half.X and math.abs(localPoint.Y) <= half.Y and math.abs(localPoint.Z) <= half.Z
+	end
+	if object:IsA("Model") then
+		local ok, cframe, size = pcall(function() return object:GetBoundingBox() end)
+		if ok then
+			local localPoint = cframe:PointToObjectSpace(point)
+			local half = (size * 0.5) + Vector3.new(18, 18, 18)
+			return math.abs(localPoint.X) <= half.X and math.abs(localPoint.Y) <= half.Y and math.abs(localPoint.Z) <= half.Z
+		end
+	end
+	return false
+end
+
+function UI.IsLocalPlayerInBus()
+	local root = Net.GetRoot()
+	if not root then return false end
+	if UI.JumpBusTrackedObject and UI.JumpBusTrackedObject.Parent then
+		if UI.IsPointNearObjectBounds(root.Position, UI.JumpBusTrackedObject) then
+			UI.LastJumpBusSeenAt = os.clock()
+			return true
+		end
+		if UI.JumpBusExitSent then return false end
+	end
+	for _, busObject in ipairs(UI.GetBusCandidates(root.Position)) do
+		if busObject.Parent and UI.IsPointNearObjectBounds(root.Position, busObject) then
+			UI.LastJumpBusSeenAt = os.clock()
+			UI.JumpBusTrackedObject = busObject
+			return true
+		end
+	end
+	return false
+end
+
+function UI.RunAutoEarlyBusJump()
+	if UI.AutoEarlyBusJumpThread then return end
+	UI.JumpBusSearchActive = true
+	UI.JumpBusExitSent = false
+	UI.JumpBusTrackedObject = nil
+	UI.JumpBusSearchStartedAt = os.clock()
+	UI.JumpBusTimerSeen = false
+	UI.LastSlapRoyaleTimerNumber = nil
+	UI.LastSlapRoyaleTimerZeroAt = -math.huge
+	UI.AutoEarlyBusJumpThread = task.spawn(function()
+		while UI.AutoEarlyBusJumpEnabled do
+			local inBus = UI.IsLocalPlayerInBus()
+			if inBus and not UI.AutoEarlyBusJumpFiredInBus and os.clock() - (UI.LastAutoEarlyBusJumpAt or 0) >= 1 then
+				if UI.FireEarlyBusJump() then
+					UI.AutoEarlyBusJumpFiredInBus = true
+					UI.LastAutoEarlyBusJumpAt = os.clock()
+				end
+			elseif not inBus and not UI.JumpBusExitSent then
+				UI.AutoEarlyBusJumpFiredInBus = false
+			end
+			task.wait(0.15)
+		end
+		UI.AutoEarlyBusJumpThread = nil
+		UI.AutoEarlyBusJumpFiredInBus = false
+		UI.JumpBusSearchActive = false
+		UI.JumpBusTimerSeen = false
+	end)
+end
+
+function UI.SetAutoEarlyBusJump(state, silent)
+	UI.AutoEarlyBusJumpEnabled = state == true
+	if UI.AutoEarlyBusJumpEnabled then
+		UI.JumpBusSearchActive = true
+		UI.JumpBusExitSent = false
+		UI.JumpBusTrackedObject = nil
+		UI.AutoEarlyBusJumpFiredInBus = false
+		UI.JumpBusSearchStartedAt = os.clock()
+		UI.JumpBusTimerSeen = false
+		UI.LastSlapRoyaleTimerNumber = nil
+		UI.LastSlapRoyaleTimerZeroAt = -math.huge
+		UI.RunAutoEarlyBusJump()
+		if not silent then createNotification("Early Bus Jump", "Auto bus jump enabled.", "Success") end
+	else
+		UI.JumpBusSearchActive = false
+		UI.JumpBusExitSent = false
+		UI.JumpBusTrackedObject = nil
+		UI.AutoEarlyBusJumpFiredInBus = false
+		UI.JumpBusTimerSeen = false
+		if not silent then createNotification("Early Bus YEET", "Auto bus jump disabled.") end
+	end
+end
+
+--==================================================================
+-- ESP
+--==================================================================
+local function ensureGuiFolder(folder, name)
+	if folder and folder.Parent then return folder end
+	local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+	local newFolder = Instance.new("Folder")
+	newFolder.Name = name or "Part"
+	newFolder.Parent = playerGui or game:GetService("CoreGui")
+	return newFolder
+end
+
+local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, UpdateInterval = 1.25 }
+
+function ESP.EnsureFolder()
+	ESP.Folder = ensureGuiFolder(ESP.Folder, "Part")
+	return ESP.Folder
+end
+
+function ESP.GetStatValue(targetPlayer, statNames)
+	local leaderstats = targetPlayer:FindFirstChild("leaderstats")
+	if leaderstats then
+		for _, statName in ipairs(statNames) do
+			local stat = leaderstats:FindFirstChild(statName)
+			if stat and stat:IsA("ValueBase") then return stat.Value end
+		end
+	end
+	for _, statName in ipairs(statNames) do
+		local attribute = targetPlayer:GetAttribute(statName)
+		if attribute ~= nil then return attribute end
+	end
+	local character = targetPlayer.Character
+	if character then
+		for _, statName in ipairs(statNames) do
+			local attribute = character:GetAttribute(statName)
+			if attribute ~= nil then return attribute end
+		end
+	end
+	return "?"
+end
+
+function ESP.GetSpeed(targetPlayer)
+	local speed = ESP.GetStatValue(targetPlayer, { "Speed", "WalkSpeed" })
+	if speed ~= "?" then return speed end
+	local humanoid = Combat.GetPlayerHumanoid(targetPlayer)
+	if humanoid then return math.floor(humanoid.WalkSpeed) end
+	return "?"
+end
+
+function ESP.Remove(targetPlayer)
+	local billboard = ESP.Billboards[targetPlayer]
+	if billboard then billboard:Destroy() end
+	ESP.Billboards[targetPlayer] = nil
+	local highlight = ESP.Highlights[targetPlayer]
+	if highlight then highlight:Destroy() end
+	ESP.Highlights[targetPlayer] = nil
+end
+
+function ESP.Create(targetPlayer)
+	if targetPlayer == player then return end
+	ESP.Remove(targetPlayer)
+	local character = targetPlayer.Character
+	local head = character and character:FindFirstChild("Head")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not character or not head or not humanoid or humanoid.Health <= 0 then return end
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "Part"
+	highlight.FillColor = Color3.fromRGB(0, 170, 255)
+	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+	highlight.FillTransparency = 0.75
+	highlight.OutlineTransparency = 0
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Parent = character
+	ESP.Highlights[targetPlayer] = highlight
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "Part"
+	billboard.Size = UDim2.fromOffset(360, 170)
+	billboard.StudsOffset = Vector3.new(0, 5.2, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 10000
+	billboard.Adornee = head
+	billboard.Parent = ESP.EnsureFolder()
+	ESP.Billboards[targetPlayer] = billboard
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Part"
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(255, 255, 255)
+	label.TextStrokeTransparency = 0.15
+	label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	label.Font = Enum.Font.GothamBlack
+	label.TextSize = 28
+	label.TextWrapped = true
+	label.RichText = true
+	label.Parent = billboard
+
+	task.spawn(function()
+		while ESP.Enabled and billboard.Parent do
+			local live = targetPlayer.Character
+			local liveHumanoid = live and live:FindFirstChildOfClass("Humanoid")
+			if not liveHumanoid or liveHumanoid.Health <= 0 then
+				ESP.Remove(targetPlayer)
+				break
+			end
+			label.Text = '<font color="rgb(255,255,255)">' .. targetPlayer.Name .. '</font>'
+				.. '\n<font color="rgb(80,255,120)">Health: ' .. tostring(math.floor(liveHumanoid.Health) .. "/" .. math.floor(liveHumanoid.MaxHealth)) .. '</font>'
+				.. '\n<font color="rgb(80,170,255)">Kills: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Kills", "Kill", "KOs" })) .. '</font>'
+				.. '\n<font color="rgb(255,80,80)">Strength: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Power", "Strength", "Slaps" })) .. '</font>'
+				.. '\n<font color="rgb(255,235,70)">Speed: ' .. tostring(ESP.GetSpeed(targetPlayer)) .. '</font>'
+			task.wait(ESP.UpdateInterval)
+		end
+	end)
+end
+
+function ESP.Refresh()
+	for _, targetPlayer in ipairs(Players:GetPlayers()) do
+		if ESP.Enabled then
+			if not ESP.Billboards[targetPlayer] then ESP.Create(targetPlayer) end
+		else
+			ESP.Remove(targetPlayer)
+		end
+	end
+end
+
+function ESP.ClearConnections()
+	for _, connection in ipairs(ESP.Connections) do connection:Disconnect() end
+	ESP.Connections = {}
+end
+
+function ESP.Enable()
+	if ESP.Enabled then return end
+	ESP.Enabled = true
+	ESP.EnsureFolder()
+	ESP.Refresh()
+	for _, targetPlayer in ipairs(Players:GetPlayers()) do
+		table.insert(ESP.Connections, targetPlayer.CharacterAdded:Connect(function()
+			task.wait(0.5)
+			if ESP.Enabled then ESP.Create(targetPlayer) end
+		end))
+	end
+	table.insert(ESP.Connections, Players.PlayerAdded:Connect(function(targetPlayer)
+		table.insert(ESP.Connections, targetPlayer.CharacterAdded:Connect(function()
+			task.wait(0.5)
+			if ESP.Enabled then ESP.Create(targetPlayer) end
+		end))
+	end))
+	table.insert(ESP.Connections, Players.PlayerRemoving:Connect(function(targetPlayer) ESP.Remove(targetPlayer) end))
+end
+
+function ESP.Disable()
+	ESP.Enabled = false
+	ESP.ClearConnections()
+	for _, targetPlayer in ipairs(Players:GetPlayers()) do ESP.Remove(targetPlayer) end
+	if ESP.Folder then
+		for _, item in ipairs(ESP.Folder:GetChildren()) do item:Destroy() end
+	end
+end
+
+function UI.SetPlayerStatsESP(state, silent)
+	if state then
+		ESP.Enable()
+		if not silent then createNotification("ESP", "Player Stats ESP enabled.", "Success") end
+	else
+		ESP.Disable()
+		if not silent then createNotification("ESP", "Player Stats ESP disabled.") end
+	end
+end
+
+--==================================================================
+-- Item ESP
+--==================================================================
+local ItemESP = { Enabled = false, Folder = nil, Rows = {}, RefreshDelay = 2, MaxDistance = 700, MaxRows = 90, KnownNameLookup = {} }
+
+ItemESP.ColorLookup = {
+	[normalizeName("True Power")] = Color3.fromRGB(255, 255, 255),
+	[normalizeName("Potion of Strength")] = Color3.fromRGB(255, 72, 86),
+	[normalizeName("Bull's Essence")] = Color3.fromRGB(255, 72, 86),
+	[normalizeName("Sphere of Fury")] = Color3.fromRGB(255, 72, 86),
+	[normalizeName("Speed Potion")] = Color3.fromRGB(255, 226, 82),
+	[normalizeName("Boba")] = Color3.fromRGB(255, 226, 82),
+	[normalizeName("Frog Potion")] = Color3.fromRGB(92, 170, 255),
+	[normalizeName("Healing Potion")] = Color3.fromRGB(98, 255, 142),
+	[normalizeName("First Aid Kit")] = Color3.fromRGB(98, 255, 142),
+	[normalizeName("Apple")] = Color3.fromRGB(98, 255, 142),
+	[normalizeName("Bandage")] = Color3.fromRGB(98, 255, 142),
+	[normalizeName("Forcefield Crystal")] = Color3.fromRGB(96, 245, 255),
+	[normalizeName("Cube of Ice")] = Color3.fromRGB(96, 245, 255),
+	[normalizeName("Gravitation Shard")] = Color3.fromRGB(190, 116, 255),
+	[normalizeName("Lightning Potion")] = Color3.fromRGB(190, 116, 255),
+	[normalizeName("Bomb")] = Color3.fromRGB(255, 145, 72),
+	[normalizeName("Bombs")] = Color3.fromRGB(255, 145, 72),
+	[normalizeName("Tomahawk")] = Color3.fromRGB(255, 145, 72),
+}
+for _, itemName in ipairs(itemNames) do ItemESP.KnownNameLookup[normalizeName(itemName)] = itemName end
+
+function ItemESP.GetColor(itemName) return ItemESP.ColorLookup[normalizeName(itemName)] or Color3.fromRGB(235, 245, 255) end
+
+function ItemESP.ClearObject(object)
+	local row = ItemESP.Rows[object]
+	if not row then return end
+	if row.Highlight then row.Highlight:Destroy() end
+	if row.Billboard then row.Billboard:Destroy() end
+	ItemESP.Rows[object] = nil
+end
+
+function ItemESP.Clear()
+	for object in pairs(ItemESP.Rows) do ItemESP.ClearObject(object) end
+	if ItemESP.Folder then
+		ItemESP.Folder:Destroy()
+		ItemESP.Folder = nil
+	end
+end
+
+function ItemESP.Refresh()
+	if not ItemESP.Enabled then return end
+	ItemESP.Folder = ensureGuiFolder(ItemESP.Folder, "Part")
+	local root = Net.GetRoot()
+	local origin = root and root.Position or nil
+	local seen = {}
+	local rows = 0
+	for _, object in ipairs(getFullCollectibleSearchPool()) do
+		if rows >= ItemESP.MaxRows then break end
+		local itemName = ItemESP.KnownNameLookup[normalizeName(object.Name)]
+		if itemName then
+			local part = getLiveItemPart(object)
+			if part and (not origin or (part.Position - origin).Magnitude <= ItemESP.MaxDistance) then
+				seen[object] = true
+				rows += 1
+				local row = ItemESP.Rows[object]
+				if not row then
+					local color = ItemESP.GetColor(itemName)
+					row = {}
+					ItemESP.Rows[object] = row
+					row.Highlight = Instance.new("Highlight")
+					row.Highlight.Name = "Part"
+					row.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					row.Highlight.FillTransparency = 0.72
+					row.Highlight.OutlineTransparency = 0
+					row.Highlight.FillColor = color
+					row.Highlight.OutlineColor = color
+					row.Highlight.Parent = ItemESP.Folder
+					row.Billboard = Instance.new("BillboardGui")
+					row.Billboard.Name = "Part"
+					row.Billboard.Size = UDim2.fromOffset(240, 48)
+					row.Billboard.StudsOffset = Vector3.new(0, 3.2, 0)
+					row.Billboard.AlwaysOnTop = true
+					row.Billboard.MaxDistance = ItemESP.MaxDistance
+					row.Billboard.Parent = ItemESP.Folder
+					row.Label = Instance.new("TextLabel")
+					row.Label.Name = "Part"
+					row.Label.Size = UDim2.fromScale(1, 1)
+					row.Label.BackgroundTransparency = 1
+					row.Label.Font = Enum.Font.GothamBlack
+					row.Label.TextSize = 20
+					row.Label.TextStrokeTransparency = 0.12
+					row.Label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+					row.Label.TextWrapped = true
+					row.Label.TextColor3 = color
+					row.Label.Text = itemName
+					row.Label.Parent = row.Billboard
+				end
+				row.Highlight.Adornee = object:IsA("Model") and object or part
+				row.Billboard.Adornee = part
+			end
+		end
+	end
+	for object in pairs(ItemESP.Rows) do
+		if not seen[object] then ItemESP.ClearObject(object) end
+	end
+end
+
+function ItemESP.SetEnabled(state)
+	ItemESP.Enabled = state == true
+	if ItemESP.Enabled then
+		ItemESP.Refresh()
+		if not Ticker.Has("itemesp") then Ticker.Add("itemesp", ItemESP.RefreshDelay, ItemESP.Refresh) end
+	else
+		Ticker.Remove("itemesp")
+		ItemESP.Clear()
+	end
+end
+
+function UI.SetItemESP(state, silent)
+	ItemESP.SetEnabled(state == true)
+	if not silent then
+		createNotification("Item ESP", state and "Item ESP enabled." or "Item ESP disabled.", state and "Success" or "Info")
+	end
+end
+
+--==================================================================
+-- Hide username
+--==================================================================
+local hideUsernameOriginalTexts = {}
+local hideUsernameConnections = {}
+
+local function hideUsernameReplace(instance)
+	if not UI.HideUsernameEnabled then return end
+	if not (instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox")) then return end
+	local ok, text = pcall(function() return instance.Text end)
+	if not ok or type(text) ~= "string" or not string.find(text, player.Name, 1, true) then return end
+	if hideUsernameOriginalTexts[instance] == nil then hideUsernameOriginalTexts[instance] = text end
+	pcall(function() instance.Text = string.gsub(text, player.Name, "...") end)
+end
+
+local function hideUsernameSweep()
+	local playerGui = player:FindFirstChild("PlayerGui")
+	local coreGui = game:GetService("CoreGui")
+	for _, container in ipairs({ playerGui, coreGui }) do
+		if container then
+			local ok, descendants = pcall(function() return container:GetDescendants() end)
+			if ok then
+				for _, instance in ipairs(descendants) do hideUsernameReplace(instance) end
+			end
+		end
+	end
+end
+
+function UI.SetHideUsername(state, silent)
+	UI.HideUsernameEnabled = state == true
+	if UI.HideUsernameEnabled then
+		local playerGui = player:FindFirstChild("PlayerGui")
+		local coreGui = game:GetService("CoreGui")
+		for _, container in ipairs({ playerGui, coreGui }) do
+			if container and not hideUsernameConnections[container] then
+				local ok, connection = pcall(function()
+					return container.DescendantAdded:Connect(function(instance)
+						task.defer(function() hideUsernameReplace(instance) end)
+					end)
+				end)
+				if ok then hideUsernameConnections[container] = connection end
+			end
+		end
+		hideUsernameSweep()
+		if not Ticker.Has("hideuser") then Ticker.Add("hideuser", 0.35, hideUsernameSweep) end
+		if not silent then createNotification("Hide Username", "Hide Username enabled.", "Success") end
+	else
+		Ticker.Remove("hideuser")
+		for container, connection in pairs(hideUsernameConnections) do
+			connection:Disconnect()
+			hideUsernameConnections[container] = nil
+		end
+		for instance, original in pairs(hideUsernameOriginalTexts) do
+			if instance and instance.Parent then pcall(function() instance.Text = original end) end
+		end
+		table.clear(hideUsernameOriginalTexts)
+		if not silent then createNotification("Hide Username", "Hide Username disabled.") end
+	end
+end
+
+--==================================================================
+-- Ported sections: instant land, aura range, auto win, kill, bomb, goto, get all, lab
+--==================================================================
 local function PortedSections()
-	UI.InstantLandEnabled = false
 	local instantLandTeleportCount = 0
 	local instantLandLastTransparency = 1
 	local instantLandCanCount = false
 
-	local function InstantLandGround(position)
+	local function InstantLandNow()
+		if instantLandTeleportCount >= 1 then return end
+		local root = Net.GetRoot()
+		local crystal = workspace:FindFirstChild("CrystalBlue", true)
+		if not root or not crystal then return end
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { player.Character }
-		local result = workspace:Raycast(position + Vector3.new(0, 40, 0), Vector3.new(0, -500, 0), params)
-		return result and (result.Position + Vector3.new(0, 3, 0)) or (position + Vector3.new(0, 3, 0))
-	end
-
-	local function InstantLandNow()
-		if instantLandTeleportCount >= 1 then return end
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
-		local crystal = workspace:FindFirstChild("CrystalBlue", true)
-		if not root or not crystal then return end
-		root.CFrame = CFrame.new(InstantLandGround(crystal.Position), root.Position + root.CFrame.LookVector)
+		local result = workspace:Raycast(crystal.Position + Vector3.new(0, 40, 0), Vector3.new(0, -500, 0), params)
+		local ground = result and (result.Position + Vector3.new(0, 3, 0)) or (crystal.Position + Vector3.new(0, 3, 0))
+		root.CFrame = CFrame.new(ground, root.Position + root.CFrame.LookVector)
 		instantLandTeleportCount += 1
 		instantLandCanCount = false
 		UI.InstantLandEnabled = false
@@ -5488,29 +5162,25 @@ local function PortedSections()
 		end
 	end
 
-	task.spawn(function()
-		while true do
-			if not UI.InstantLandEnabled then
-				instantLandLastTransparency = 1
-				task.wait(0.2)
-				continue
-			end
-			local character = player.Character
-			if instantLandTeleportCount < 1 and character then
-				local head = character:FindFirstChild("Head")
-				if head then
-					local transparency = head.Transparency
-					if transparency == 1 then instantLandCanCount = true end
-					if transparency == 0 and instantLandLastTransparency ~= 0 and instantLandCanCount then InstantLandNow() end
-					instantLandLastTransparency = transparency
-				else
-					instantLandLastTransparency = 1
-				end
-			else
-				instantLandLastTransparency = 1
-			end
-			task.wait(0.1)
+	Ticker.Add("instantland", 0.1, function()
+		if not UI.InstantLandEnabled then
+			instantLandLastTransparency = 1
+			return
 		end
+		local character = player.Character
+		if instantLandTeleportCount >= 1 or not character then
+			instantLandLastTransparency = 1
+			return
+		end
+		local head = character:FindFirstChild("Head")
+		if not head then
+			instantLandLastTransparency = 1
+			return
+		end
+		local transparency = head.Transparency
+		if transparency == 1 then instantLandCanCount = true end
+		if transparency == 0 and instantLandLastTransparency ~= 0 and instantLandCanCount then InstantLandNow() end
+		instantLandLastTransparency = transparency
 	end)
 
 	player.CharacterAdded:Connect(function()
@@ -5538,7 +5208,7 @@ local function PortedSections()
 
 	local function CreateSlapAuraRange()
 		RemoveSlapAuraRange()
-		local _, root = Wait.ForCharacter(player, 10)
+		local _, root = Wait.ForCharacter(10)
 		if not root then return end
 		local diameter = Combat.SlapAuraRange * 2
 		local ball = Instance.new("Part")
@@ -5573,14 +5243,11 @@ local function PortedSections()
 		end
 	end
 
-	function Combat.SetSlapAuraSpeed(mode)
-		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.25 or 0.45
-	end
-
+	-- Auto win
 	local autoWinTarget = nil
 	local autoWinHitCount = 0
 	local autoWinPauseUntil = 0
-	local AUTO_WIN_INTERVAL = 3
+	local AUTO_WIN_INTERVAL = 2.5
 	local AUTO_WIN_TARGETS_BEFORE_PAUSE = 5
 	local AUTO_WIN_PAUSE_DURATION = 10
 
@@ -5603,59 +5270,49 @@ local function PortedSections()
 	end
 
 	local function AutoWinGetClosestPlayer(skipRagdolled)
-		local character = player.Character
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local root = Net.GetRoot()
+		local humanoid = Net.GetHumanoid()
 		if not humanoid or humanoid.Health <= 0 or not root then return nil end
-		local closestPlayer = nil
-		local closestDistance = math.huge
+		local closest, closestDistance = nil, math.huge
 		for _, targetPlayer in ipairs(Players:GetPlayers()) do
 			local targetRoot = targetPlayer ~= player and AutoWinGetRoot(targetPlayer)
 			if targetRoot and not (skipRagdolled and AutoWinIsRagdolled(targetPlayer)) then
 				local distance = (root.Position - targetRoot.Position).Magnitude
 				if distance < closestDistance then
 					closestDistance = distance
-					closestPlayer = targetPlayer
+					closest = targetPlayer
 				end
 			end
 		end
-		return closestPlayer
+		return closest
 	end
 
-	task.spawn(function()
-		while true do
-			task.wait(AUTO_WIN_INTERVAL)
-			if Combat.AutoWinEnabled and os.clock() >= autoWinPauseUntil then
-				local ok, err = pcall(function()
-					local character = player.Character
-					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-					local root = character and character:FindFirstChild("HumanoidRootPart")
-					if not humanoid or humanoid.Health <= 0 or not root then return end
-					if Combat.AutoWinMode == "One at a time" then
-						if not autoWinTarget or not AutoWinGetRoot(autoWinTarget) then
-							autoWinTarget = AutoWinGetClosestPlayer(false)
-						end
-						local targetRoot = AutoWinGetRoot(autoWinTarget)
-						if targetRoot then
-							root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
-							root.AssemblyLinearVelocity = Vector3.zero
-						end
-					else
-						autoWinTarget = AutoWinGetClosestPlayer(true)
-						local targetRoot = AutoWinGetRoot(autoWinTarget)
-						if targetRoot and not AutoWinIsRagdolled(autoWinTarget) then
-							root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
-							root.AssemblyLinearVelocity = Vector3.zero
-							autoWinHitCount += 1
-							if autoWinHitCount >= AUTO_WIN_TARGETS_BEFORE_PAUSE then
-								autoWinHitCount = 0
-								autoWinPauseUntil = os.clock() + AUTO_WIN_PAUSE_DURATION
-								autoWinTarget = nil
-							end
-						end
-					end
-				end)
-				if not ok then warn("[Auto Win]", err) end
+	Ticker.Add("autowin", AUTO_WIN_INTERVAL, function()
+		if not Combat.AutoWinEnabled or os.clock() < autoWinPauseUntil then return end
+		local root = Net.GetRoot()
+		local humanoid = Net.GetHumanoid()
+		if not humanoid or humanoid.Health <= 0 or not root then return end
+		if Combat.AutoWinMode == "One at a time" then
+			if not autoWinTarget or not AutoWinGetRoot(autoWinTarget) then
+				autoWinTarget = AutoWinGetClosestPlayer(false)
+			end
+			local targetRoot = AutoWinGetRoot(autoWinTarget)
+			if targetRoot then
+				root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
+				root.AssemblyLinearVelocity = Vector3.zero
+			end
+		else
+			autoWinTarget = AutoWinGetClosestPlayer(true)
+			local targetRoot = AutoWinGetRoot(autoWinTarget)
+			if targetRoot and not AutoWinIsRagdolled(autoWinTarget) then
+				root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
+				root.AssemblyLinearVelocity = Vector3.zero
+				autoWinHitCount += 1
+				if autoWinHitCount >= AUTO_WIN_TARGETS_BEFORE_PAUSE then
+					autoWinHitCount = 0
+					autoWinPauseUntil = os.clock() + AUTO_WIN_PAUSE_DURATION
+					autoWinTarget = nil
+				end
 			end
 		end
 	end)
@@ -5679,6 +5336,7 @@ local function PortedSections()
 		autoWinPauseUntil = 0
 	end
 
+	-- Kill player
 	local killLoopRunning = false
 	local killRagdollWaitCount = 0
 	local KILL_MAX_RAGDOLL_WAITS = 5
@@ -5697,11 +5355,6 @@ local function PortedSections()
 		end
 	end
 
-	local function KillGetLocalRoot()
-		local character = player.Character
-		return character and character:FindFirstChild("HumanoidRootPart")
-	end
-
 	local function KillGetTargetRoot()
 		local character = Combat.KillTargetPlayer and Combat.KillTargetPlayer.Character
 		return character and character:FindFirstChild("HumanoidRootPart")
@@ -5711,8 +5364,8 @@ local function PortedSections()
 		local character = Combat.KillTargetPlayer and Combat.KillTargetPlayer.Character
 		if not character then return false end
 		if character:GetAttribute("Ragdolled") == true then return true end
-		local ragdolledValue = character:FindFirstChild("Ragdolled", true)
-		if ragdolledValue and ragdolledValue:IsA("BoolValue") and ragdolledValue.Value then return true end
+		local ragdolled = character:FindFirstChild("Ragdolled", true)
+		if ragdolled and ragdolled:IsA("BoolValue") and ragdolled.Value then return true end
 		local humanoid = character:FindFirstChildOfClass("Humanoid")
 		if humanoid then
 			local state = humanoid:GetState()
@@ -5741,7 +5394,7 @@ local function PortedSections()
 		killTargetDeathConnection = humanoid.Died:Connect(function()
 			Combat.KillTeleportEnabled = false
 			killRagdollWaitCount = 0
-			createNotification("Kill Player", (Combat.KillTargetPlayer and Combat.KillTargetPlayer.Name or "Target") .. " died. Teleport disabled.")
+			createNotification("Kill Player", (Combat.KillTargetPlayer and Combat.KillTargetPlayer.Name or "Target") .. " died. Teleport off.")
 		end)
 	end
 
@@ -5749,9 +5402,7 @@ local function PortedSections()
 		KillDisconnectTargetConnections()
 		local targetPlayer = Combat.KillTargetPlayer
 		if not targetPlayer then return end
-		if targetPlayer.Character then
-			task.spawn(function() KillSetupCharacter(targetPlayer.Character) end)
-		end
+		if targetPlayer.Character then task.spawn(function() KillSetupCharacter(targetPlayer.Character) end) end
 		killTargetCharacterConnection = targetPlayer.CharacterAdded:Connect(function(character)
 			task.spawn(function() KillSetupCharacter(character) end)
 		end)
@@ -5774,7 +5425,7 @@ local function PortedSections()
 			else
 				killRagdollWaitCount += 1
 				if killRagdollWaitCount >= KILL_MAX_RAGDOLL_WAITS then
-					createNotification("Kill Player", "Ragdoll limit reached. Waiting 15 seconds.")
+					createNotification("Kill Player", "Ragdoll limit. Waiting 15s.")
 					Wait.Sleep(KILL_RAGDOLL_COOLDOWN, function() return Combat.KillTeleportEnabled end)
 					killRagdollWaitCount = 0
 				else
@@ -5798,19 +5449,19 @@ local function PortedSections()
 					break
 				end
 				if not KillWaitUntilUnragdolled() then break end
-				local localRoot = KillGetLocalRoot()
+				local root = Net.GetRoot()
 				local targetRoot = KillGetTargetRoot()
-				if not localRoot or not targetRoot then
+				if not root or not targetRoot then
 					task.wait(0.1)
 				else
-					local originalCFrame = localRoot.CFrame
-					Net.Teleport(localRoot, targetRoot.CFrame)
-					task.wait(0.5)
+					local original = root.CFrame
+					Net.Teleport(root, targetRoot.CFrame, nil, { Fast = true })
+					task.wait(0.45)
 					if Combat.KillTeleportEnabled then
-						local currentRoot = KillGetLocalRoot()
-						if currentRoot then Net.Teleport(currentRoot, originalCFrame) end
+						local current = Net.GetRoot()
+						if current then Net.Teleport(current, original, nil, { Fast = true }) end
 					end
-					task.wait(0.5)
+					task.wait(0.45)
 				end
 			end
 			killLoopRunning = false
@@ -5875,24 +5526,19 @@ local function PortedSections()
 	Players.PlayerAdded:Connect(function() task.wait(0.2) Combat.RefreshKillTargetList() end)
 	Players.PlayerRemoving:Connect(function() task.wait(0.2) Combat.RefreshKillTargetList() end)
 
-	task.spawn(function()
-		while true do
-			if Items.AutoBombBusEnabled then
-				local character = player.Character
-				local head = character and character:FindFirstChild("Head")
-				if head and head.Transparency == 1 then
-					Wait.Sleep(10.3, function() return Items.AutoBombBusEnabled end)
-					local currentCharacter = player.Character
-					local backpack = player:FindFirstChild("Backpack")
-					local bomb = (currentCharacter and currentCharacter:FindFirstChild("Bomb"))
-						or (backpack and backpack:FindFirstChild("Bomb"))
-					if bomb and currentCharacter then
-						bomb.Parent = currentCharacter
-						pcall(function() bomb:Activate() end)
-					end
-				end
-			end
-			task.wait(0.05)
+	-- Auto bomb bus
+	Ticker.Add("autobomb", 0.1, function()
+		if not Items.AutoBombBusEnabled then return end
+		local character = player.Character
+		local head = character and character:FindFirstChild("Head")
+		if not head or head.Transparency ~= 1 then return end
+		Wait.Sleep(10.3, function() return Items.AutoBombBusEnabled end)
+		local current = player.Character
+		local backpack = player:FindFirstChild("Backpack")
+		local bomb = (current and current:FindFirstChild("Bomb")) or (backpack and backpack:FindFirstChild("Bomb"))
+		if bomb and current then
+			bomb.Parent = current
+			pcall(function() bomb:Activate() end)
 		end
 	end)
 
@@ -5903,12 +5549,13 @@ local function PortedSections()
 		end
 	end
 
+	-- Auto goto crate
 	local autoGotoCrateRunning = false
 
 	local function AutoGotoCratePosition(crate)
 		if crate.PrimaryPart then return crate.PrimaryPart.Position end
-		local success, pivot = pcall(function() return crate:GetPivot() end)
-		return success and pivot.Position or nil
+		local ok, pivot = pcall(function() return crate:GetPivot() end)
+		return ok and pivot.Position or nil
 	end
 
 	local function AutoGotoCrateIsBroken(crate)
@@ -5922,11 +5569,9 @@ local function PortedSections()
 	end
 
 	local function AutoGotoCrateClosest(cratesFolder)
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local root = Net.GetRoot()
 		if not root then return nil end
-		local closest = nil
-		local closestDistance = math.huge
+		local closest, closestDistance = nil, math.huge
 		for _, crate in ipairs(cratesFolder:GetChildren()) do
 			if crate.Name == "Crate" then
 				local position = AutoGotoCratePosition(crate)
@@ -5945,6 +5590,7 @@ local function PortedSections()
 	function Items.SetAutoGotoCrate(state, silent)
 		Items.AutoGotoCrateEnabled = state == true
 		if not Items.AutoGotoCrateEnabled then
+			Ticker.Remove("autogoto")
 			if not silent then createNotification("Auto goto crate", "Auto goto crate disabled.") end
 			return
 		end
@@ -5952,30 +5598,30 @@ local function PortedSections()
 		local cratesFolder = shipments and shipments:FindFirstChild("Crates")
 		if not cratesFolder then
 			Items.AutoGotoCrateEnabled = false
-			createNotification("Auto goto crate", "Workspace.Shipments.Crates not found.")
+			createNotification("Auto goto crate", "Shipments.Crates not found.")
 			if UI.ToggleRefs.AutoGotoCrate then UI.ToggleRefs.AutoGotoCrate.Set(false, false) end
 			return
 		end
 		if not autoGotoCrateRunning then
 			autoGotoCrateRunning = true
-			task.spawn(function()
-				local targetCrate = nil
-				while Items.AutoGotoCrateEnabled and cratesFolder.Parent do
-					if not targetCrate or AutoGotoCrateIsBroken(targetCrate) then
-						targetCrate = AutoGotoCrateClosest(cratesFolder)
-						local character = player.Character
-						local root = character and character:FindFirstChild("HumanoidRootPart")
-						local position = targetCrate and AutoGotoCratePosition(targetCrate)
-						if root and position then root.CFrame = CFrame.new(position + Vector3.new(0, 10, 0)) end
-					end
-					task.wait(0.1)
+			local targetCrate = nil
+			Ticker.Add("autogoto", 0.12, function()
+				if not Items.AutoGotoCrateEnabled or not cratesFolder.Parent then
+					autoGotoCrateRunning = false
+					return
 				end
-				autoGotoCrateRunning = false
+				if not targetCrate or AutoGotoCrateIsBroken(targetCrate) then
+					targetCrate = AutoGotoCrateClosest(cratesFolder)
+					local root = Net.GetRoot()
+					local position = targetCrate and AutoGotoCratePosition(targetCrate)
+					if root and position then root.CFrame = CFrame.new(position + Vector3.new(0, 10, 0)) end
+				end
 			end)
 		end
 		if not silent then createNotification("Auto goto crate", "Auto goto crate enabled.", "Success") end
 	end
 
+	-- Get all items
 	local getAllItemsRunning = false
 	local getAllItemsNoclipConnection = nil
 
@@ -6001,12 +5647,10 @@ local function PortedSections()
 	end
 
 	local function FindClosestGetAllTool()
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local root = Net.GetRoot()
 		local itemsRoot = workspace:FindFirstChild("Items")
 		if not root or not itemsRoot then return nil end
-		local closest = nil
-		local closestDistance = math.huge
+		local closest, closestDistance = nil, math.huge
 		for _, tool in ipairs(itemsRoot:GetChildren()) do
 			if tool:IsA("Tool") then
 				local handle = tool:FindFirstChild("Handle")
@@ -6023,8 +5667,7 @@ local function PortedSections()
 	end
 
 	local function TweenToGetAllTool(tool)
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local root = Net.GetRoot()
 		local handle = tool and tool:FindFirstChild("Handle")
 		if not root or not handle then return false end
 		local tween = TweenService:Create(root, TweenInfo.new(0.1, Enum.EasingStyle.Linear), {
@@ -6097,282 +5740,9 @@ local function PortedSections()
 		if Items.GetAllItemsEnabled then SetGetAllItemsNoclip(true) end
 	end)
 
-	task.spawn(function()
-		while true do
-			if Anti.AntiAcidEnabled then
-				local whitelist = {
-					Colliders = true, Effects = true, IgnoreList = true, InteractableEvents = true, Items = true,
-					Map = true, MapBounds = true, ["Rubbled Remains"] = true, Shipments = true, Lobby = true,
-					Halloween = true, SoundRegions = true, Part = true
-				}
-				for _, object in ipairs(workspace:GetChildren()) do
-					if object:IsA("Folder") and not whitelist[object.Name] and object ~= Combat.AntiSlapBoxFolder then
-						for _, child in ipairs(object:GetChildren()) do child:Destroy() end
-						object:Destroy()
-					end
-				end
-			end
-			task.wait(0.35)
-		end
-	end)
-
-	function Anti.SetAntiAcid(state, silent)
-		Anti.AntiAcidEnabled = state == true
-		if not silent then
-			createNotification("Anti Acid", Anti.AntiAcidEnabled and "Anti Acid enabled." or "Anti Acid disabled.", Anti.AntiAcidEnabled and "Success" or "Info")
-		end
-	end
-
-	task.spawn(function()
-		while true do
-			if Anti.AntiLavaEnabled then
-				local map = workspace:FindFirstChild("Map")
-				local pool = map or workspace
-				for _, object in ipairs(pool:GetDescendants()) do
-					if object:IsA("BasePart") and object.Name == "Lava" then object:Destroy() end
-				end
-			end
-			task.wait(0.5)
-		end
-	end)
-
-	function Anti.SetAntiLava(state, silent)
-		Anti.AntiLavaEnabled = state == true
-		if not silent then
-			createNotification("Anti Lava", Anti.AntiLavaEnabled and "Anti Lava enabled." or "Anti Lava disabled.", Anti.AntiLavaEnabled and "Success" or "Info")
-		end
-	end
-
-	task.spawn(function()
-		while true do
-			if Anti.AntiCubeOfDeathEnabled then
-				local rubble = workspace:FindFirstChild("Rubbled Remains")
-				if rubble then
-					for _, object in ipairs(rubble:GetDescendants()) do
-						if object.Name == "Cube of Death" or object.Name == "Death" then object:Destroy() end
-					end
-				end
-			end
-			task.wait(0.5)
-		end
-	end)
-
-	function Anti.SetAntiCubeOfDeath(state, silent)
-		Anti.AntiCubeOfDeathEnabled = state == true
-		if not silent then
-			createNotification("Anti Cube of Death", Anti.AntiCubeOfDeathEnabled and "Anti Cube of Death enabled." or "Anti Cube of Death disabled.", Anti.AntiCubeOfDeathEnabled and "Success" or "Info")
-		end
-	end
-
-	task.spawn(function()
-		while true do
-			if Anti.RemoveZoneEffectEnabled then
-				for _, object in ipairs(workspace:GetDescendants()) do
-					if object.Name == "ZoneEffects" then object:Destroy() end
-				end
-			end
-			task.wait(2)
-		end
-	end)
-
-	function Anti.SetRemoveZoneEffect(state, silent)
-		Anti.RemoveZoneEffectEnabled = state == true
-		if not silent then
-			createNotification("Remove Zone Effect", Anti.RemoveZoneEffectEnabled and "Remove Zone Effect enabled." or "Remove Zone Effect disabled.", Anti.RemoveZoneEffectEnabled and "Success" or "Info")
-		end
-	end
-
-	task.spawn(function()
-		while true do
-			if Anti.DeleteAllSeatsEnabled then
-				for _, object in ipairs(workspace:GetDescendants()) do
-					if object:IsA("Seat") or object:IsA("VehicleSeat") then object:Destroy() end
-				end
-			end
-			task.wait(3)
-		end
-	end)
-
-	function Anti.SetDeleteAllSeats(state, silent)
-		Anti.DeleteAllSeatsEnabled = state == true
-		if not silent then
-			createNotification("Delete All Seats", Anti.DeleteAllSeatsEnabled and "Delete All Seats enabled." or "Delete All Seats disabled.", Anti.DeleteAllSeatsEnabled and "Success" or "Info")
-		end
-	end
-
-	task.spawn(function()
-		while true do
-			if UI.SpeedBoostEnabled then
-				local character = player.Character
-				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-				local root = character and character:FindFirstChild("HumanoidRootPart")
-				if humanoid and root then
-					local direction = humanoid.MoveDirection
-					if direction.Magnitude > 0 then root.CFrame = root.CFrame + (direction * 0.5) end
-				end
-			end
-			task.wait(0.1)
-		end
-	end)
-
-	function UI.SetSpeedBoost(state, silent)
-		UI.SpeedBoostEnabled = state == true
-		if not silent then
-			createNotification("Speed Boost", UI.SpeedBoostEnabled and "Speed Boost enabled." or "Speed Boost disabled.", UI.SpeedBoostEnabled and "Success" or "Info")
-		end
-	end
-
-	local zoneCenterPushConnection = nil
-	local zoneCenterPushElapsed = 0
-	local zoneCenterPushWasPushing = false
-	local zoneCenterPushLastWarning = 0
-	local ZONE_PUSH_CHECK_INTERVAL = 0.1
-	local ZONE_PUSH_MAX_SPEED = 70
-
-	local function ZoneCenterPushGetZone()
-		local zone = workspace:FindFirstChild("Zone1", true)
-		return zone and zone:IsA("BasePart") and zone or nil
-	end
-
-	local function ZoneCenterPushStopLoop()
-		if zoneCenterPushConnection then
-			zoneCenterPushConnection:Disconnect()
-			zoneCenterPushConnection = nil
-		end
-		zoneCenterPushElapsed = 0
-		zoneCenterPushWasPushing = false
-	end
-
-	local function ZoneCenterPushStartLoop()
-		ZoneCenterPushStopLoop()
-		zoneCenterPushConnection = RunService.Heartbeat:Connect(function(dt)
-			if not Anti.ZoneCenterPushEnabled then return end
-			zoneCenterPushElapsed += dt
-			if zoneCenterPushElapsed < ZONE_PUSH_CHECK_INTERVAL then return end
-			zoneCenterPushElapsed = 0
-			local zone = ZoneCenterPushGetZone()
-			if not zone then
-				if os.clock() - zoneCenterPushLastWarning > 3 then
-					zoneCenterPushLastWarning = os.clock()
-					createNotification("Zone Center Push", "Zone1 wasn't found in Workspace.")
-				end
-				return
-			end
-			local character = player.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			local root = character and character:FindFirstChild("HumanoidRootPart")
-			if not humanoid or not root or humanoid.Health <= 0 then return end
-			if character:GetAttribute("inZone") == true then
-				local offset = zone.Position - root.Position
-				local direction = Vector3.new(offset.X, 0, offset.Z)
-				if direction.Magnitude >= 0.1 then
-					direction = direction.Unit
-					local speed = math.min(Anti.ZoneCenterPushForce * 0.5, ZONE_PUSH_MAX_SPEED)
-					local velocity = root.AssemblyLinearVelocity
-					root.AssemblyLinearVelocity = Vector3.new(direction.X * speed, velocity.Y, direction.Z * speed)
-				end
-				if not zoneCenterPushWasPushing then
-					createNotification("Zone Center Push", "Pushing toward Zone1's center!")
-				end
-				zoneCenterPushWasPushing = true
-			else
-				if zoneCenterPushWasPushing then createNotification("Zone Center Push", "Outside the zone. Push stopped.") end
-				zoneCenterPushWasPushing = false
-			end
-		end)
-	end
-
-	function Anti.SetZoneCenterPush(state, silent)
-		Anti.ZoneCenterPushEnabled = state == true
-		if Anti.ZoneCenterPushEnabled then
-			if not ZoneCenterPushGetZone() then
-				Anti.ZoneCenterPushEnabled = false
-				createNotification("Zone Center Push", "Couldn't find Zone1 in Workspace.")
-				if UI.ToggleRefs.ZoneCenterPush then UI.ToggleRefs.ZoneCenterPush.Set(false, false) end
-				return
-			end
-			ZoneCenterPushStartLoop()
-			if not silent then createNotification("Zone Center Push", "Enabled! Force starts at 1.", "Success") end
-		else
-			ZoneCenterPushStopLoop()
-			if not silent then createNotification("Zone Center Push", "Disabled.") end
-		end
-	end
-
-	function Anti.SetZoneCenterPushForce(value)
-		Anti.ZoneCenterPushForce = tonumber(value) or 1
-	end
-
-	player.CharacterAdded:Connect(function()
-		task.wait(1)
-		if Anti.ZoneCenterPushEnabled then ZoneCenterPushStartLoop() end
-	end)
-
-	local hideUsernameOriginalTexts = {}
-	local hideUsernameConnections = {}
-	local hideUsernameLoopRunning = false
-
-	local function HideUsernameReplace(instance)
-		if not UI.HideUsernameEnabled or not (instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox")) then return end
-		local success, currentText = pcall(function() return instance.Text end)
-		if not success or type(currentText) ~= "string" or not string.find(currentText, player.Name, 1, true) then return end
-		if hideUsernameOriginalTexts[instance] == nil then hideUsernameOriginalTexts[instance] = currentText end
-		pcall(function() instance.Text = string.gsub(currentText, player.Name, "...") end)
-	end
-
-	local function HideUsernameScanGui(container)
-		local success, descendants = pcall(function() return container:GetDescendants() end)
-		if success then
-			for _, instance in ipairs(descendants) do HideUsernameReplace(instance) end
-		end
-	end
-
-	function UI.SetHideUsername(state, silent)
-		UI.HideUsernameEnabled = state == true
-		if UI.HideUsernameEnabled then
-			if not hideUsernameLoopRunning then
-				hideUsernameLoopRunning = true
-				local playerGui = player:WaitForChild("PlayerGui")
-				local coreGui = game:GetService("CoreGui")
-				for _, container in ipairs({ playerGui, coreGui }) do
-					if not hideUsernameConnections[container] then
-						local success, connection = pcall(function()
-							return container.DescendantAdded:Connect(function(instance)
-								task.defer(function() HideUsernameReplace(instance) end)
-							end)
-						end)
-						if success then hideUsernameConnections[container] = connection end
-					end
-				end
-				task.spawn(function()
-					while UI.HideUsernameEnabled do
-						HideUsernameScanGui(playerGui)
-						HideUsernameScanGui(coreGui)
-						task.wait()
-					end
-					hideUsernameLoopRunning = false
-				end)
-			end
-			if not silent then createNotification("Hide Username", "Hide Username enabled.", "Success") end
-		else
-			hideUsernameLoopRunning = false
-			for container, connection in pairs(hideUsernameConnections) do
-				connection:Disconnect()
-				hideUsernameConnections[container] = nil
-			end
-			for instance, originalText in pairs(hideUsernameOriginalTexts) do
-				if instance and instance.Parent then
-					pcall(function() instance.Text = originalText end)
-				end
-			end
-			table.clear(hideUsernameOriginalTexts)
-			if not silent then createNotification("Hide Username", "Hide Username disabled.") end
-		end
-	end
-
+	-- Lobby hider
 	function Teleport.ToLobbyHider()
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local character, root = Wait.ForCharacter(5)
 		local lobby = workspace:FindFirstChild("Lobby")
 		local ceiling = lobby and lobby:FindFirstChild("Ceiling")
 		if not root or not ceiling then
@@ -6382,18 +5752,18 @@ local function PortedSections()
 		local params = RaycastParams.new()
 		params.FilterType = Enum.RaycastFilterType.Exclude
 		params.FilterDescendantsInstances = { character }
-		local base = ceiling.Position
-		local result = workspace:Raycast(base + Vector3.new(0, 50, 0), Vector3.new(0, -600, 0), params)
-		local top = result and (result.Position + Vector3.new(0, 4, 0)) or (base + Vector3.new(0, 50, 0))
+		local result = workspace:Raycast(ceiling.Position + Vector3.new(0, 50, 0), Vector3.new(0, -600, 0), params)
+		local top = result and (result.Position + Vector3.new(0, 4, 0)) or (ceiling.Position + Vector3.new(0, 50, 0))
 		Net.Teleport(root, CFrame.new(top, root.Position + root.CFrame.LookVector))
 		createNotification("Lobby Hider", "Hid above the lobby.", "Success")
 	end
 
+	-- Lab code
 	local LabAssetCodes = {
 		["9648755440"] = "8", ["9648765536"] = "2", ["9648723237"] = "3", ["9648718450"] = "6",
 		["9648769161"] = "4", ["9648730082"] = "6", ["9648734698"] = "2", ["9648712563"] = "2",
 		["9648742013"] = "7", ["9648745618"] = "3", ["9648715920"] = "6", ["9648752438"] = "2",
-		["9648749145"] = "8", ["9648759883"] = "9", ["9648738553"] = "8"
+		["9648749145"] = "8", ["9648759883"] = "9", ["9648738553"] = "8",
 	}
 
 	local function LabGetCode()
@@ -6417,7 +5787,7 @@ local function PortedSections()
 			local image = tostring(imageObject.Image)
 			local assetId = image:match("[?&]id=(%d+)") or image:match("rbxassetid://(%d+)") or image:match("(%d+)$")
 			local digit = assetId and LabAssetCodes[assetId]
-			if not digit then return nil, "Unknown image at position " .. index .. ": " .. image end
+			if not digit then return nil, "Unknown image at " .. index .. ": " .. image end
 			result[index] = digit
 		end
 		return table.concat(result), nil
@@ -6472,14 +5842,14 @@ local function PortedSections()
 			return
 		end
 		local doorPart = door:IsA("BasePart") and door or door:FindFirstChildWhichIsA("BasePart", true)
-		local character, root = Wait.ForCharacter(player, 6)
+		local character, root = Wait.ForCharacter(6)
 		if not doorPart or not character or not root then
-			createNotification("Open Lab + Teleport", "No door part or character root found.", "Warning")
+			createNotification("Open Lab + Teleport", "No door part or character root.", "Warning")
 			return
 		end
 		Net.Teleport(root, CFrame.new(doorPart.Position + (-doorPart.CFrame.RightVector * 20)) * (root.CFrame - root.CFrame.Position))
 		if not LabResetKeypad(buttonsFolder) then
-			createNotification("Open Lab + Teleport", "Reset button or ClickDetector missing.", "Warning")
+			createNotification("Open Lab + Teleport", "Reset button missing.", "Warning")
 			return
 		end
 		task.wait(0.2)
@@ -6488,7 +5858,7 @@ local function PortedSections()
 			createNotification("Open Lab + Teleport", enterError or "Could not enter the code.", "Warning")
 			return
 		end
-		createNotification("Code Entered [ " .. code .. " ]", "Reset keypad, teleported left of door, and entered code.", "Success")
+		createNotification("Code Entered [ " .. code .. " ]", "Reset, teleported, entered.", "Success")
 	end
 
 	function Main.OpenBunker()
@@ -6503,7 +5873,7 @@ local function PortedSections()
 			return
 		end
 		if not LabResetKeypad(buttonsFolder) then
-			createNotification("Open Bunker", "Reset button or ClickDetector missing.", "Warning")
+			createNotification("Open Bunker", "Reset button missing.", "Warning")
 			return
 		end
 		task.wait(0.2)
@@ -6512,7 +5882,7 @@ local function PortedSections()
 			createNotification("Open Bunker", enterError or "Could not enter the code.", "Warning")
 			return
 		end
-		createNotification("Bunker Code Entered [ " .. code .. " ]", "Keypad reset and code entered. No teleport performed.", "Success")
+		createNotification("Bunker Code Entered [ " .. code .. " ]", "Keypad reset and code entered.", "Success")
 	end
 
 	function Main.ShowLabCode()
@@ -6521,21 +5891,120 @@ local function PortedSections()
 			createNotification("Show Lab Code", codeError or "Could not read the code.", "Warning")
 			return
 		end
-		createNotification("Lab Code: " .. code, "Code will disappear in 10 seconds.", "Info", nil, 10, true)
+		createNotification("Lab Code: " .. code, "Disappears in 10s.", "Info", nil, 10, true)
 	end
 
 	function UI.SetMaxZoomOut(value)
 		pcall(function() player.CameraMaxZoomDistance = tonumber(value) or 128 end)
 	end
+
+	function UI.SetSpeedBoost(state, silent)
+		UI.SpeedBoostEnabled = state == true
+		SpeedBoostAmount = UI.SpeedBoostEnabled and 12 or 0
+		if not silent then
+			createNotification("Speed Boost", UI.SpeedBoostEnabled and "Speed Boost enabled." or "Speed Boost disabled.", UI.SpeedBoostEnabled and "Success" or "Info")
+		end
+	end
 end
 
 PortedSections()
 
+--==================================================================
+-- Recommended settings
+--==================================================================
+function UI.GetRecommendedFeatureState(key)
+	local map = {
+		ExpandHitbox = Combat.HitboxExpanded, VisualizeHitboxes = Combat.HitboxVisible,
+		SlapAura = Combat.SlapAuraEnabled, AutoCollect = Items.AutoCollectEnabled,
+		AutoPermanentItems = autoPermanentEnabled, AutoPickup = Items.AutoPickupEnabled,
+		AutoHeal = autoHealEnabled, EarlyAutoCollect = Items.EarlyAutoCollectEnabled,
+		EarlyBusJump = UI.AutoEarlyBusJumpEnabled, InfiniteJump = UI.InfiniteJumpEnabled,
+		AntiRagdoll = Combat.AntiSlapEnabled, AutoSort = autoSortEnabled, PlayerESP = ESP.Enabled,
+		ItemESP = ItemESP.Enabled, AutoRejoin = UI.AutoRejoinEnabled, AutoSlap = Combat.AutoGloveTapEnabled,
+		FastCollectCrates = Items.FastCollectCratesEnabled, CrateAura = Items.CrateAuraEnabled,
+		AntiStaff = Anti.StaffEnabled, HideUnderMap = Anti.HideUnderMapEnabled,
+		DisableNotifications = NotificationsDisabled, InstantLand = UI.InstantLandEnabled,
+		SlapAuraRange = Combat.SlapAuraRangePart ~= nil, AutoWin = Combat.AutoWinEnabled,
+		KillPlayer = Combat.KillTeleportEnabled, AutoBombBus = Items.AutoBombBusEnabled,
+		AutoGotoCrate = Items.AutoGotoCrateEnabled, GetAllItems = Items.GetAllItemsEnabled,
+		AntiAcid = Anti.AntiAcidEnabled, AntiLava = Anti.AntiLavaEnabled, AntiAcidLava = Anti.AcidLavaEnabled,
+		AntiCubeOfDeath = Anti.AntiCubeOfDeathEnabled, RemoveZoneEffect = Anti.RemoveZoneEffectEnabled,
+		DeleteAllSeats = Anti.DeleteAllSeatsEnabled, SpeedBoost = UI.SpeedBoostEnabled,
+		ZoneCenterPush = Anti.ZoneCenterPushEnabled, HideUsername = UI.HideUsernameEnabled,
+		WalkSpeed = Speed.Enabled,
+	}
+	local value = map[key]
+	if value ~= nil then return value == true end
+	local toggle = UI.ToggleRefs[key]
+	if toggle and toggle.Get then return toggle.Get() == true end
+	return nil
+end
+
+function UI.SetToggleByKey(key, value, fireCallback, options)
+	options = options or {}
+	local desired = value == true
+	local attempts = 0
+	local maxAttempts = options.MaxAttempts or 10
+	local retryDelay = options.RetryDelay or 0.2
+	local checkFeatureState = options.CheckFeatureState ~= false
+	local function apply()
+		attempts += 1
+		local toggle = UI.ToggleRefs[key]
+		if toggle and toggle.Set then
+			toggle.Set(desired, fireCallback ~= false)
+			if toggle.Sync then toggle.Sync() end
+			if attempts < maxAttempts then
+				task.delay(retryDelay, function()
+					local latest = UI.ToggleRefs[key]
+					if latest and checkFeatureState then
+						local state = UI.GetRecommendedFeatureState(key)
+						if (state ~= nil and state ~= desired) or (latest.Get and latest.Get() ~= desired) then
+							apply()
+							return
+						end
+					end
+					if latest and latest.Sync then latest.Sync() end
+				end)
+			end
+			return
+		end
+		if attempts < maxAttempts then task.delay(0.15, apply) end
+	end
+	apply()
+end
+
+function UI.SetRecommendedSettings(state, silent)
+	local enabled = state == true
+	local function setToggle(key, value, fireCallback, options)
+		options = options or {}
+		UI.SetToggleByKey(key, value, fireCallback, options)
+	end
+	setToggle("SlapAura", enabled)
+	setToggle("AutoHeal", enabled)
+	setToggle("AntiRagdoll", enabled)
+	setToggle("AutoSort", enabled)
+	setToggle("PlayerESP", enabled)
+	setToggle("ItemESP", enabled)
+	setToggle("AutoRejoin", enabled)
+	if enabled then
+		setToggle("EarlyBusJump", true, false, { CheckFeatureState = false })
+		UI.SetAutoEarlyBusJump(true, true)
+		UI.OpenTeleportMenu()
+	else
+		setToggle("EarlyBusJump", false, false, { CheckFeatureState = false })
+		UI.SetAutoEarlyBusJump(false, true)
+		UI.CloseTeleportSideMenu(false)
+	end
+	task.delay(0.3, syncAllToggleVisuals)
+end
+
+--==================================================================
+-- Auto rejoin
+--==================================================================
 UI.AutoRejoinEnabled = false
 UI.AutoRejoinConnections = {}
 UI.AutoRejoinBusy = false
 UI.AutoRejoinPlaceId = 9426795465
-UI.AutoRejoinServerPageLimit = 4
 
 function UI.DisconnectAutoRejoin()
 	for _, connection in ipairs(UI.AutoRejoinConnections) do
@@ -6544,12 +6013,12 @@ function UI.DisconnectAutoRejoin()
 	table.clear(UI.AutoRejoinConnections)
 end
 
-function UI.FetchAutoRejoinServers(placeId, cursor)
+function UI.FetchServers(placeId, cursor)
 	local url = "https://games.roblox.com/v1/games/" .. tostring(placeId) .. "/servers/Public?sortOrder=Desc&limit=100"
 	if type(cursor) == "string" and cursor ~= "" then
-		local encodedCursor = cursor
-		pcall(function() encodedCursor = HttpService:UrlEncode(cursor) end)
-		url = url .. "&cursor=" .. tostring(encodedCursor)
+		local encoded = cursor
+		pcall(function() encoded = HttpService:UrlEncode(cursor) end)
+		url = url .. "&cursor=" .. tostring(encoded)
 	end
 	local body = nil
 	local ok, result = pcall(function() return game:HttpGet(url) end)
@@ -6563,14 +6032,10 @@ function UI.FetchAutoRejoinServers(placeId, cursor)
 			requestFunction = http.request
 		elseif type(http_request) == "function" then
 			requestFunction = http_request
-		elseif type(request) == "function" then
-			requestFunction = request
 		end
 		if type(requestFunction) == "function" then
-			local requestOk, response = pcall(function()
-				return requestFunction({ Url = url, Method = "GET" })
-			end)
-			if requestOk and type(response) == "table" then body = response.Body or response.body end
+			local reqOk, response = pcall(function() return requestFunction({ Url = url, Method = "GET" }) end)
+			if reqOk and type(response) == "table" then body = response.Body or response.body end
 		end
 	end
 	if type(body) ~= "string" or body == "" then return nil end
@@ -6579,55 +6044,51 @@ function UI.FetchAutoRejoinServers(placeId, cursor)
 	return nil
 end
 
-function UI.GetHighestPlayerAutoRejoinServer(placeId)
-	local bestServerId = nil
-	local bestPlaying = -1
-	local bestMaxPlayers = 0
+function UI.GetFullestServer(placeId)
 	local cursor = nil
-	for _ = 1, UI.AutoRejoinServerPageLimit do
-		local decoded = UI.FetchAutoRejoinServers(placeId, cursor)
+	for _ = 1, 4 do
+		local decoded = UI.FetchServers(placeId, cursor)
 		if type(decoded) ~= "table" then break end
+		local bestId, bestPlaying, bestMax = nil, -1, 0
 		for _, server in ipairs(decoded.data or {}) do
-			local serverId = tostring(server.id or "")
+			local id = tostring(server.id or "")
 			local playing = tonumber(server.playing) or 0
 			local maxPlayers = tonumber(server.maxPlayers) or 0
-			if serverId ~= "" and serverId ~= game.JobId and playing < 30
+			if id ~= "" and id ~= game.JobId and playing < 30
 				and (maxPlayers <= 0 or playing < maxPlayers) and playing > bestPlaying then
-				bestServerId = serverId
+				bestId = id
 				bestPlaying = playing
-				bestMaxPlayers = maxPlayers
+				bestMax = maxPlayers
 			end
 		end
-		if bestServerId then break end
+		if bestId then return bestId, bestPlaying, bestMax end
 		cursor = decoded.nextPageCursor
 		if type(cursor) ~= "string" or cursor == "" then break end
 	end
-	return bestServerId, bestPlaying, bestMaxPlayers
+	return nil
 end
 
 function UI.TeleportAutoRejoin(reason)
 	if UI.AutoRejoinBusy then return end
 	UI.AutoRejoinBusy = true
-	createNotification("Auto Rejoin", "Finding fullest server after " .. tostring(reason) .. ".", "Info")
+	createNotification("Auto Rejoin", "Finding a server after " .. tostring(reason) .. ".", "Info")
 	task.spawn(function()
 		local ok, err = pcall(function()
 			local placeId = tonumber(UI.AutoRejoinPlaceId) or game.PlaceId
-			local serverId, playing, maxPlayers = UI.GetHighestPlayerAutoRejoinServer(placeId)
-			local joinedServer = false
+			local serverId, playing, maxPlayers = UI.GetFullestServer(placeId)
+			local joined = false
 			if serverId then
-				createNotification("lmao how u died dummy", "Joining fullest server (" .. tostring(playing) .. "/" .. tostring(maxPlayers) .. ").", "Info")
-				joinedServer = pcall(function()
-					Services.TeleportService:TeleportToPlaceInstance(placeId, serverId, player)
-				end)
+				createNotification("Auto Rejoin", "Joining " .. tostring(playing) .. "/" .. tostring(maxPlayers) .. ".", "Info")
+				joined = pcall(function() Services.TeleportService:TeleportToPlaceInstance(placeId, serverId, player) end)
 			end
-			if not joinedServer then
+			if not joined then
 				createNotification("Auto Rejoin", "Joining place " .. tostring(placeId) .. ".", "Info")
 				pcall(function() Services.TeleportService:Teleport(placeId, player) end)
 			end
 			task.wait(3)
 		end)
 		UI.AutoRejoinBusy = false
-		if not ok then warn("[SVCLUTCHER HUB] auto rejoin: " .. tostring(err)) end
+		if not ok then warn("[SVCLUTCHER] auto rejoin: " .. tostring(err)) end
 	end)
 end
 
@@ -6662,8 +6123,7 @@ function UI.SetAutoRejoin(state, silent)
 end
 
 function UI.DoInfiniteJump()
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local humanoid = Net.GetHumanoid()
 	if not humanoid or humanoid.Health <= 0 then return end
 	pcall(function()
 		humanoid.Jump = true
@@ -6671,891 +6131,134 @@ function UI.DoInfiniteJump()
 	end)
 end
 
-function UI.StartInfiniteJump()
-	if UI.InfiniteJumpConnection then return end
-	UI.InfiniteJumpConnection = UserInputService.JumpRequest:Connect(function()
-		if UI.InfiniteJumpEnabled then UI.DoInfiniteJump() end
-	end)
-end
-
-function UI.StopInfiniteJump()
-	if UI.InfiniteJumpConnection then
-		UI.InfiniteJumpConnection:Disconnect()
-		UI.InfiniteJumpConnection = nil
-	end
-end
-
 function UI.SetInfiniteJump(state, silent)
 	UI.InfiniteJumpEnabled = state == true
 	if UI.InfiniteJumpEnabled then
-		UI.StartInfiniteJump()
+		if not UI.InfiniteJumpConnection then
+			UI.InfiniteJumpConnection = UserInputService.JumpRequest:Connect(function()
+				if UI.InfiniteJumpEnabled then UI.DoInfiniteJump() end
+			end)
+		end
 		if not silent then createNotification("Infinite rabbit", "Infinite Jump enabled.", "Success") end
 	else
-		UI.StopInfiniteJump()
+		if UI.InfiniteJumpConnection then
+			UI.InfiniteJumpConnection:Disconnect()
+			UI.InfiniteJumpConnection = nil
+		end
 		if not silent then createNotification("Infinite rabbit", "Infinite Jump disabled.") end
 	end
 end
 
-local function ensureGuiFolder(folder, name)
-	if folder and folder.Parent then return folder end
-	local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
-	local newFolder = Instance.new("Folder")
-	newFolder.Name = name or "Part"
-	newFolder.Parent = playerGui or game:GetService("CoreGui")
-	return newFolder
-end
-
-local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 1.5 }
-
-function ESP.EnsureFolder()
-	ESP.Folder = ensureGuiFolder(ESP.Folder, "Part")
-	return ESP.Folder
-end
-
-function ESP.GetStatValue(targetPlayer, statNames)
-	local cache = ESP.StatObjectCache[targetPlayer]
-	if cache then
-		for _, statName in ipairs(statNames) do
-			local cachedStat = cache[statName]
-			if cachedStat and cachedStat.Parent and cachedStat:IsA("ValueBase") then return cachedStat.Value end
-		end
-	end
-	local leaderstats = targetPlayer:FindFirstChild("leaderstats")
-	if leaderstats then
-		for _, statName in ipairs(statNames) do
-			local stat = leaderstats:FindFirstChild(statName)
-			if stat and stat:IsA("ValueBase") then
-				ESP.StatObjectCache[targetPlayer] = ESP.StatObjectCache[targetPlayer] or {}
-				ESP.StatObjectCache[targetPlayer][statName] = stat
-				return stat.Value
-			end
-		end
-	end
-	for _, statName in ipairs(statNames) do
-		local attribute = targetPlayer:GetAttribute(statName)
-		if attribute ~= nil then return attribute end
-	end
-	local character = targetPlayer.Character
-	if character then
-		for _, statName in ipairs(statNames) do
-			local attribute = character:GetAttribute(statName)
-			if attribute ~= nil then return attribute end
-		end
-		for _, object in ipairs(character:GetDescendants()) do
-			for _, statName in ipairs(statNames) do
-				if normalizeName(object.Name) == normalizeName(statName) and object:IsA("ValueBase") then
-					ESP.StatObjectCache[targetPlayer] = ESP.StatObjectCache[targetPlayer] or {}
-					ESP.StatObjectCache[targetPlayer][statName] = object
-					return object.Value
-				end
-			end
-		end
-	end
-	for _, object in ipairs(targetPlayer:GetDescendants()) do
-		for _, statName in ipairs(statNames) do
-			if normalizeName(object.Name) == normalizeName(statName) and object:IsA("ValueBase") then
-				ESP.StatObjectCache[targetPlayer] = ESP.StatObjectCache[targetPlayer] or {}
-				ESP.StatObjectCache[targetPlayer][statName] = object
-				return object.Value
-			end
-		end
-	end
-	return "?"
-end
-
-function ESP.GetSpeed(targetPlayer)
-	local statSpeed = ESP.GetStatValue(targetPlayer, { "Speed", "WalkSpeed" })
-	if statSpeed ~= "?" then return statSpeed end
-	local character = targetPlayer.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if humanoid then return math.floor(humanoid.WalkSpeed) end
-	return "?"
-end
-
-function ESP.Remove(targetPlayer)
-	local existingBillboard = ESP.Billboards[targetPlayer]
-	if existingBillboard then existingBillboard:Destroy() end
-	ESP.Billboards[targetPlayer] = nil
-	local existingHighlight = ESP.Highlights[targetPlayer]
-	if existingHighlight then existingHighlight:Destroy() end
-	ESP.Highlights[targetPlayer] = nil
-	ESP.StatObjectCache[targetPlayer] = nil
-end
-
-function ESP.Create(targetPlayer)
-	if targetPlayer == player then return end
-	ESP.Remove(targetPlayer)
-	local character = targetPlayer.Character
-	local head = character and character:FindFirstChild("Head")
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not character or not head or not humanoid or humanoid.Health <= 0 then
-		ESP.Remove(targetPlayer)
-		return
-	end
-	local highlight = Instance.new("Highlight")
-	highlight.Name = "Part"
-	highlight.FillColor = Color3.fromRGB(0, 170, 255)
-	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-	highlight.FillTransparency = 0.75
-	highlight.OutlineTransparency = 0
-	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	highlight.Parent = character
-	ESP.Highlights[targetPlayer] = highlight
-	local billboard = Instance.new("BillboardGui")
-	billboard.Name = "Part"
-	billboard.Size = UDim2.fromOffset(360, 170)
-	billboard.StudsOffset = Vector3.new(0, 5.2, 0)
-	billboard.AlwaysOnTop = true
-	billboard.MaxDistance = 10000
-	billboard.Adornee = head
-	billboard.Parent = ESP.EnsureFolder()
-	ESP.Billboards[targetPlayer] = billboard
-	local label = Instance.new("TextLabel")
-	label.Name = "Part"
-	label.Size = UDim2.fromScale(1, 1)
-	label.BackgroundTransparency = 1
-	label.TextColor3 = Color3.fromRGB(255, 255, 255)
-	label.TextStrokeTransparency = 0.15
-	label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-	label.Font = Enum.Font.GothamBlack
-	label.TextSize = 28
-	label.TextWrapped = true
-	label.RichText = true
-	label.Parent = billboard
-	task.spawn(function()
-		while ESP.Enabled and billboard.Parent do
-			local liveCharacter = targetPlayer.Character
-			local liveHumanoid = liveCharacter and liveCharacter:FindFirstChildOfClass("Humanoid")
-			if not liveHumanoid or liveHumanoid.Health <= 0 then
-				ESP.Remove(targetPlayer)
-				break
-			end
-			label.Text =
-				'<font color="rgb(255,255,255)">' .. targetPlayer.Name .. '</font>'
-				.. '\n<font color="rgb(80,255,120)">Health: ' .. tostring(math.floor(liveHumanoid.Health) .. "/" .. math.floor(liveHumanoid.MaxHealth)) .. '</font>'
-				.. '\n<font color="rgb(80,170,255)">Kills: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Kills", "Kill", "KOs" })) .. '</font>'
-				.. '\n<font color="rgb(255,80,80)">Strength: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Power", "Strength", "Slaps" })) .. '</font>'
-				.. '\n<font color="rgb(255,235,70)">Speed: ' .. tostring(ESP.GetSpeed(targetPlayer)) .. '</font>'
-			task.wait(ESP.UpdateInterval or 1.5)
-		end
-	end)
-end
-
-function ESP.Refresh()
-	for _, targetPlayer in ipairs(Players:GetPlayers()) do
-		if ESP.Enabled then
-			ESP.Create(targetPlayer)
-		else
-			ESP.Remove(targetPlayer)
-		end
-	end
-end
-
-function ESP.ClearConnections()
-	for _, connection in ipairs(ESP.Connections) do connection:Disconnect() end
-	ESP.Connections = {}
-end
-
-function ESP.Enable()
-	if ESP.Enabled then return end
-	ESP.Enabled = true
-	ESP.EnsureFolder()
-	ESP.Refresh()
-	for _, targetPlayer in ipairs(Players:GetPlayers()) do
-		table.insert(ESP.Connections, targetPlayer.CharacterAdded:Connect(function()
-			task.wait(0.5)
-			if ESP.Enabled then ESP.Create(targetPlayer) end
-		end))
-	end
-	table.insert(ESP.Connections, Players.PlayerAdded:Connect(function(targetPlayer)
-		table.insert(ESP.Connections, targetPlayer.CharacterAdded:Connect(function()
-			task.wait(0.5)
-			if ESP.Enabled then ESP.Create(targetPlayer) end
-		end))
-	end))
-	table.insert(ESP.Connections, Players.PlayerRemoving:Connect(function(targetPlayer)
-		ESP.Remove(targetPlayer)
-	end))
-end
-
-function ESP.Disable()
-	ESP.Enabled = false
-	ESP.ClearConnections()
-	for _, targetPlayer in ipairs(Players:GetPlayers()) do ESP.Remove(targetPlayer) end
-	if ESP.Folder then
-		for _, item in ipairs(ESP.Folder:GetChildren()) do item:Destroy() end
-	end
-end
-
-function UI.SetPlayerStatsESP(state, silent)
-	if state then
-		ESP.Enable()
-		if not silent then createNotification("ESP", "Player Stats ESP enabled.", "Success") end
-	else
-		ESP.Disable()
-		if not silent then createNotification("ESP", "Player Stats ESP disabled.") end
-	end
-end
-
-local ItemESP = {
-	Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 4,
-	MaxDistance = 700, KnownNameLookup = {}
-}
-
-ItemESP.Colors = {
-	Default = Color3.fromRGB(235, 245, 255), TruePower = Color3.fromRGB(255, 255, 255),
-	Power = Color3.fromRGB(255, 72, 86), Speed = Color3.fromRGB(255, 226, 82), Jump = Color3.fromRGB(92, 170, 255),
-	Heal = Color3.fromRGB(98, 255, 142), Defense = Color3.fromRGB(96, 245, 255),
-	Utility = Color3.fromRGB(190, 116, 255), Danger = Color3.fromRGB(255, 145, 72)
-}
-
-ItemESP.ColorLookup = {
-	[normalizeName("True Power")] = ItemESP.Colors.TruePower,
-	[normalizeName("Potion of Strength")] = ItemESP.Colors.Power,
-	[normalizeName("Bull's Essence")] = ItemESP.Colors.Power,
-	[normalizeName("Sphere of Fury")] = ItemESP.Colors.Power,
-	[normalizeName("Speed Potion")] = ItemESP.Colors.Speed,
-	[normalizeName("Boba")] = ItemESP.Colors.Speed,
-	[normalizeName("Frog Potion")] = ItemESP.Colors.Jump,
-	[normalizeName("Healing Potion")] = ItemESP.Colors.Heal,
-	[normalizeName("First Aid Kit")] = ItemESP.Colors.Heal,
-	[normalizeName("Apple")] = ItemESP.Colors.Heal,
-	[normalizeName("Bandage")] = ItemESP.Colors.Heal,
-	[normalizeName("Forcefield Crystal")] = ItemESP.Colors.Defense,
-	[normalizeName("Cube of Ice")] = ItemESP.Colors.Defense,
-	[normalizeName("Gravitation Shard")] = ItemESP.Colors.Utility,
-	[normalizeName("Lightning Potion")] = ItemESP.Colors.Utility,
-	[normalizeName("Bomb")] = ItemESP.Colors.Danger,
-	[normalizeName("Bombs")] = ItemESP.Colors.Danger,
-	[normalizeName("Tomahawk")] = ItemESP.Colors.Danger
-}
-
-for _, itemName in ipairs(itemNames) do ItemESP.KnownNameLookup[normalizeName(itemName)] = itemName end
-
-function ItemESP.GetColor(itemName) return ItemESP.ColorLookup[normalizeName(itemName)] or ItemESP.Colors.Default end
-
-function ItemESP.GetKnownName(object)
-	if not object or not (object:IsA("Model") or object:IsA("Tool") or object:IsA("BasePart")) then return nil end
-	return ItemESP.KnownNameLookup[normalizeName(getItemDisplayName(object))]
-end
-
-function ItemESP.GetSearchPool() return getFullCollectibleSearchPool() end
-
-function ItemESP.ClearObject(object)
-	local row = ItemESP.Rows[object]
-	if not row then return end
-	if row.Highlight then row.Highlight:Destroy() end
-	if row.Billboard then row.Billboard:Destroy() end
-	ItemESP.Rows[object] = nil
-end
-
-function ItemESP.Clear()
-	for object in pairs(ItemESP.Rows) do ItemESP.ClearObject(object) end
-	if ItemESP.Folder then
-		ItemESP.Folder:Destroy()
-		ItemESP.Folder = nil
-	end
-end
-
-function ItemESP.EnsureFolder()
-	ItemESP.Folder = ensureGuiFolder(ItemESP.Folder, "Part")
-	return ItemESP.Folder
-end
-
-function ItemESP.CreateOrUpdate(object, itemName, part)
-	ItemESP.EnsureFolder()
-	local color = ItemESP.GetColor(itemName)
-	local row = ItemESP.Rows[object]
-	if not row then
-		row = {}
-		ItemESP.Rows[object] = row
-		row.Highlight = Instance.new("Highlight")
-		row.Highlight.Name = "Part"
-		row.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-		row.Highlight.FillTransparency = 0.72
-		row.Highlight.OutlineTransparency = 0
-		row.Highlight.Parent = ItemESP.Folder
-		row.Billboard = Instance.new("BillboardGui")
-		row.Billboard.Name = "Part"
-		row.Billboard.Size = UDim2.fromOffset(240, 48)
-		row.Billboard.StudsOffset = Vector3.new(0, 3.2, 0)
-		row.Billboard.AlwaysOnTop = true
-		row.Billboard.MaxDistance = ItemESP.MaxDistance
-		row.Billboard.Parent = ItemESP.Folder
-		row.Label = Instance.new("TextLabel")
-		row.Label.Name = "Part"
-		row.Label.Size = UDim2.fromScale(1, 1)
-		row.Label.BackgroundTransparency = 1
-		row.Label.Font = Enum.Font.GothamBlack
-		row.Label.TextSize = 20
-		row.Label.TextStrokeTransparency = 0.12
-		row.Label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-		row.Label.TextWrapped = true
-		row.Label.Parent = row.Billboard
-	end
-	row.Highlight.Adornee = object:IsA("Model") and object or part
-	row.Highlight.FillColor = color
-	row.Highlight.OutlineColor = color
-	row.Billboard.Adornee = part
-	row.Label.Text = itemName
-	row.Label.TextColor3 = color
-end
-
-function ItemESP.Refresh()
-	local seen = {}
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local origin = root and root.Position or nil
-	for _, object in ipairs(ItemESP.GetSearchPool()) do
-		local itemName = ItemESP.GetKnownName(object)
-		if itemName then
-			local part = getLiveItemPart(object)
-			if part and (not origin or (part.Position - origin).Magnitude <= ItemESP.MaxDistance) then
-				seen[object] = true
-				ItemESP.CreateOrUpdate(object, itemName, part)
-			end
-		end
-	end
-	for object in pairs(ItemESP.Rows) do
-		if not seen[object] then ItemESP.ClearObject(object) end
-	end
-end
-
-function ItemESP.Start()
-	if ItemESP.Thread then return end
-	ItemESP.Thread = task.spawn(function()
-		while ItemESP.Enabled do
-			ItemESP.Refresh()
-			task.wait(ItemESP.RefreshDelay)
-		end
-		ItemESP.Thread = nil
-	end)
-end
-
-function ItemESP.SetEnabled(state)
-	ItemESP.Enabled = state == true
-	if ItemESP.Enabled then
-		ItemESP.Start()
-		ItemESP.Refresh()
-	else
-		ItemESP.Clear()
-	end
-end
-
-function UI.SetItemESP(state, silent)
-	ItemESP.SetEnabled(state == true)
-	if not silent then
-		createNotification("Item ESP", state and "Item ESP enabled." or "Item ESP disabled.", state and "Success" or "Info")
-	end
-end
-
-UI.JumpBusExitSent = false
-UI.JumpBusTrackedObject = nil
-UI.LastSlapRoyaleTimerNumber = nil
-UI.LastSlapRoyaleTimerZeroAt = -math.huge
-UI.JumpBusSearchStartedAt = 0
-UI.JumpBusTimerSeen = false
-UI.BusSearchCache = {}
-UI.LastBusSearchAt = 0
-
-function UI.FireRemoteAction(label, remoteName, ...)
-	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-	local remote = remotes and remotes:FindFirstChild(remoteName)
-	if remote and remote:IsA("RemoteEvent") then
-		local ok, err = pcall(function(...) remote:FireServer(...) end, ...)
-		if ok then
-			createNotification(label, remoteName .. " request sent.", "Success")
-			return true
-		end
-		createNotification(label, "Failed: " .. tostring(err), "Error")
-		return false
-	end
-	createNotification(label, remoteName .. " remote not found.", "Error")
-	return false
-end
-
-function UI.RequestEarlyBusPriorityTeleport(delaySeconds, forceRestart)
-	task.delay(delaySeconds or 0, function()
-		for _ = 1, 30 do
-			if UI.TeleportToEarlyBusPriorityItem then
-				UI.TeleportToEarlyBusPriorityItem(forceRestart)
-				return
-			end
-			task.wait(0.2)
-		end
-	end)
-end
-
-function UI.FireEarlyBusJump()
-	local success = UI.FireRemoteAction("Early Bus Jump", "BusJumping", true)
-	if success then
-		UI.JumpBusExitSent = true
-		UI.LastAutoEarlyBusJumpAt = os.clock()
-		local earlyUnlockAt = os.clock() + 10
-		Items.EarlyBusFBlockActive = true
-		Teleport.BlockFUntil = math.max(Teleport.BlockFUntil or 0, earlyUnlockAt)
-		Teleport.RefreshPickupLock()
-		task.delay(math.max(0.05, earlyUnlockAt - os.clock()), function()
-			if Teleport.BlockFUntil <= earlyUnlockAt + 0.02 then
-				Items.EarlyBusFBlockActive = false
-				Teleport.RefreshPickupLock()
-			end
-		end)
-		if UI.TeleportToEarlyBusPriorityItem then
-			UI.TeleportToEarlyBusPriorityItem(true)
-		else
-			UI.RequestEarlyBusPriorityTeleport(0, true)
-		end
-	end
-	return success
-end
-
-function UI.RefreshJumpBusTimerWindow()
-	local timerNumber = Main.FindSlapRoyaleTimer()
-	local now = os.clock()
-	if timerNumber then
-		UI.JumpBusTimerSeen = true
-		if timerNumber <= 5 or (UI.LastSlapRoyaleTimerNumber and UI.LastSlapRoyaleTimerNumber > 0 and timerNumber <= 0) then
-			UI.LastSlapRoyaleTimerZeroAt = now
-		end
-		UI.LastSlapRoyaleTimerNumber = timerNumber
-	elseif UI.LastSlapRoyaleTimerNumber and UI.LastSlapRoyaleTimerNumber <= 5 then
-		UI.LastSlapRoyaleTimerZeroAt = now
-		UI.LastSlapRoyaleTimerNumber = nil
-	else
-		UI.LastSlapRoyaleTimerNumber = nil
-	end
-end
-
-function UI.IsJumpBusDetectionActive()
-	UI.RefreshJumpBusTimerWindow()
-	if UI.JumpBusExitSent then return true end
-	if UI.JumpBusSearchActive ~= true then return false end
-	local now = os.clock()
-	if now - (UI.LastSlapRoyaleTimerZeroAt or -math.huge) <= 7 then return true end
-	return not UI.JumpBusTimerSeen and now - (UI.JumpBusSearchStartedAt or 0) <= 12
-end
-
-function UI.IsJumpBusCandidate(object)
-	return string.find(string.lower(object.Name), "bus", 1, true) ~= nil and (object:IsA("Model") or object:IsA("BasePart"))
-end
-
-function UI.GetBusCandidates(rootPosition)
-	if os.clock() - (UI.LastBusSearchAt or 0) < 0.65 then return UI.BusSearchCache or {} end
-	local results = {}
-	if UI.IsJumpBusDetectionActive() and rootPosition then
-		local seen = {}
-		local ok, nearbyParts = pcall(function()
-			return workspace:GetPartBoundsInBox(CFrame.new(rootPosition), Vector3.new(180, 130, 180))
-		end)
-		if ok then
-			for _, part in ipairs(nearbyParts) do
-				local candidate = Teleport.GetBusCandidateFromObject(part)
-				if candidate and not seen[candidate] then
-					seen[candidate] = true
-					table.insert(results, candidate)
-				end
-			end
-		end
-		if #results == 0 then
-			for _, object in ipairs(workspace:GetChildren()) do
-				if UI.IsJumpBusCandidate(object) and not seen[object] then
-					seen[object] = true
-					table.insert(results, object)
-				end
-			end
-		end
-	end
-	UI.BusSearchCache = results
-	UI.LastBusSearchAt = os.clock()
-	return results
-end
-
-function UI.IsPointNearObjectBounds(point, object)
-	if object:IsA("BasePart") then
-		local localPoint = object.CFrame:PointToObjectSpace(point)
-		local halfSize = (object.Size * 0.5) + Vector3.new(14, 14, 14)
-		return math.abs(localPoint.X) <= halfSize.X and math.abs(localPoint.Y) <= halfSize.Y and math.abs(localPoint.Z) <= halfSize.Z
-	end
-	if object:IsA("Model") then
-		local ok, cframe, size = pcall(function() return object:GetBoundingBox() end)
-		if ok then
-			local localPoint = cframe:PointToObjectSpace(point)
-			local halfSize = (size * 0.5) + Vector3.new(18, 18, 18)
-			return math.abs(localPoint.X) <= halfSize.X and math.abs(localPoint.Y) <= halfSize.Y and math.abs(localPoint.Z) <= halfSize.Z
-		end
-	end
-	return false
-end
-
-function UI.IsLocalPlayerInBus()
-	local character = player.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not root then return false end
-	if UI.JumpBusTrackedObject and UI.JumpBusTrackedObject.Parent then
-		if UI.IsPointNearObjectBounds(root.Position, UI.JumpBusTrackedObject) then
-			UI.LastJumpBusSeenAt = os.clock()
-			return true
-		end
-		if UI.JumpBusExitSent then return false end
-	end
-	for _, busObject in ipairs(UI.GetBusCandidates(root.Position)) do
-		if busObject.Parent and UI.IsPointNearObjectBounds(root.Position, busObject) then
-			UI.LastJumpBusSeenAt = os.clock()
-			UI.JumpBusTrackedObject = busObject
-			return true
-		end
-	end
-	return false
-end
-
-function UI.FindEarlyBusPriorityLandingTarget()
-	for _, wantedName in ipairs(Items.PermanentCollectStopOrder) do
-		local manualObject, manualPart = Items.FindManualItem(wantedName)
-		if manualObject and manualPart and getLiveItemPart(manualObject) == manualPart then
-			return wantedName, manualPart.CFrame, manualPart.Position, manualObject, manualPart
-		end
-	end
-	for _, wantedName in ipairs(Items.PermanentCollectStopOrder) do
-		local itemName, itemCFrame, itemPosition, itemObject, itemPart = findLiveItemByName(wantedName)
-		if itemName and itemObject and itemPart then return itemName, itemCFrame, itemPosition, itemObject, itemPart end
-	end
-	for _, wantedName in ipairs(Items.PermanentCollectStopOrder) do
-		local itemName, itemCFrame, itemPosition, itemObject, itemPart = findLiveItemByName(wantedName, true)
-		if itemName and itemObject and itemPart then return itemName, itemCFrame, itemPosition, itemObject, itemPart end
-	end
-	return nil, nil, nil, nil, nil
-end
-
-function UI.GetEarlyBusLandingCFrames(itemPart, character, itemObject)
-	local itemExclude = {}
-	local groundExclude = {}
-	local landingCFrames = {}
-	if character then
-		table.insert(itemExclude, character)
-		table.insert(groundExclude, character)
-	end
-	if itemObject then
-		table.insert(itemExclude, itemObject)
-		table.insert(groundExclude, itemObject)
-	end
-	if itemPart then table.insert(groundExclude, itemPart) end
-	local function addLanding(cframe)
-		if typeof(cframe) ~= "CFrame" then return end
-		for _, existing in ipairs(landingCFrames) do
-			if (existing.Position - cframe.Position).Magnitude <= 1.5 then return end
-		end
-		table.insert(landingCFrames, cframe)
-	end
-	addLanding(Teleport.GetItemCFrame(itemPart, itemExclude))
-	addLanding(Teleport.GetGroundCFrame(itemPart.Position, groundExclude, true))
-	local offsets = {
-		Vector3.zero, Vector3.new(4, 0, 0), Vector3.new(-4, 0, 0), Vector3.new(0, 0, 4), Vector3.new(0, 0, -4),
-		Vector3.new(6, 0, 6), Vector3.new(-6, 0, 6), Vector3.new(6, 0, -6), Vector3.new(-6, 0, -6)
-	}
-	for _, offset in ipairs(offsets) do
-		addLanding(Teleport.GetGroundCFrame(itemPart.Position + offset, groundExclude, true))
-	end
-	addLanding(CFrame.new(itemPart.Position + Vector3.new(0, 4, 0)))
-	return landingCFrames
-end
-
-function UI.PrepareEarlyBusLandingCharacter(character, root)
-	if root and root.Parent then
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if humanoid then
-		pcall(function()
-			humanoid.Sit = false
-			humanoid.PlatformStand = false
-			humanoid.Jump = true
-			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-		end)
-	end
-end
-
-function UI.TryEarlyBusItemLanding(root, itemPart, character, itemObject, teleportToken)
-	if not root or not root.Parent or not itemPart or not itemPart.Parent then return nil end
-	local landingCFrames = UI.GetEarlyBusLandingCFrames(itemPart, character, itemObject)
-	for attempt = 1, 5 do
-		if Items.EarlyBusPriorityTeleportToken ~= teleportToken then return nil end
-		for _, landingCFrame in ipairs(landingCFrames) do
-			if not root.Parent or not itemPart.Parent then return nil end
-			UI.PrepareEarlyBusLandingCharacter(character, root)
-			Teleport.MoveRoot(root, landingCFrame, itemPart.Position)
-			task.wait(attempt == 1 and 0.08 or 0.12)
-			local rootPosition = root.Position
-			local flatRoot = Vector3.new(rootPosition.X, 0, rootPosition.Z)
-			local flatItem = Vector3.new(itemPart.Position.X, 0, itemPart.Position.Z)
-			local landingDistance = (rootPosition - landingCFrame.Position).Magnitude
-			local itemFlatDistance = (flatRoot - flatItem).Magnitude
-			local landingYDistance = math.abs(rootPosition.Y - landingCFrame.Position.Y)
-			if landingDistance <= 10 or (itemFlatDistance <= 14 and landingYDistance <= 12) then
-				root.AssemblyLinearVelocity = Vector3.zero
-				root.AssemblyAngularVelocity = Vector3.zero
-				return landingCFrame
-			end
-		end
-		task.wait(0.08)
-	end
-	return nil
-end
-
-function UI.TeleportToEarlyBusPriorityItem(forceRestart)
-	if Items.EarlyBusPriorityTeleportBusy and not forceRestart then return end
-	Items.EarlyBusPriorityTeleportBusy = true
-	Items.EarlyBusPriorityTeleportToken = (Items.EarlyBusPriorityTeleportToken or 0) + 1
-	local teleportToken = Items.EarlyBusPriorityTeleportToken
-	task.spawn(function()
-		local ok, err = pcall(function()
-			Items.LastEarlyBusPriorityTeleportAt = os.clock()
-			createNotification("BUS OVERRIDE", "Automatically handles early bus jumping.", "Info")
-			local itemName, itemCFrame, itemPosition, itemObject, itemPart = nil, nil, nil, nil, nil
-			local findUntil = os.clock() + 18
-			local postLandingLockActive = false
-			repeat
-				if Items.EarlyBusPriorityTeleportToken ~= teleportToken then return end
-				Items.RebuildSearchCache()
-				itemName, itemCFrame, itemPosition, itemObject, itemPart = UI.FindEarlyBusPriorityLandingTarget()
-				if itemName and itemPart and isSameItemStillThere(itemObject, itemPart, itemName) then break end
-				task.wait(0.1)
-			until os.clock() >= findUntil
-			if itemName and itemPart and isSameItemStillThere(itemObject, itemPart, itemName) then
-				local character, root = Wait.ForCharacter(player, 5)
-				if root then
-					local groundCFrame = UI.TryEarlyBusItemLanding(root, itemPart, character, itemObject, teleportToken)
-					if groundCFrame then
-						local unlockAt = os.clock() + 10
-						postLandingLockActive = true
-						Items.EarlyAutoCollectPauseUntil = math.max(Items.EarlyAutoCollectPauseUntil or 0, unlockAt + 1)
-						Items.EarlyBusFBlockActive = true
-						Teleport.BlockFUntil = math.max(Teleport.BlockFUntil or 0, unlockAt)
-						Teleport.RefreshPickupLock()
-						createNotification("EARLY BUS YEET", "DONT COLLECT FOR 10 SEC DUMMY.", "Info")
-						task.delay(math.max(0.05, unlockAt - os.clock()), function()
-							if Items.EarlyBusPriorityTeleportToken ~= teleportToken then return end
-							Items.EarlyBusFBlockActive = false
-							Teleport.RefreshPickupLock()
-							createNotification("EARLY BUS YEET", "U CAN COLLECT. DONT BE DUMB WITH COOLDOWN.", "Info")
-						end)
-						Teleport.StabilizeItemView(root, itemPart)
-						Teleport.AddFixedStrike(Teleport.DefaultMaxStrikes, Teleport.DefaultCooldown)
-						createNotification("Early Bus Jump", "Teleported to " .. itemName .. ".", "Success")
-					else
-						createNotification("Early Bus Jump", "Could not stay on the item landing position.", "Error")
-					end
-				end
-			else
-				createNotification("Early Bus Jump", "No priority item was ready to teleport to.", "Warning")
-			end
-			if not postLandingLockActive then
-				local unlockAt = Teleport.BlockFUntil or 0
-				task.delay(math.max(0.05, unlockAt - os.clock()), function()
-					if Teleport.BlockFUntil <= unlockAt + 0.02 then
-						Items.EarlyBusFBlockActive = false
-						Teleport.RefreshPickupLock()
-					end
-				end)
-			end
-			task.wait(1)
-		end)
-		if Items.EarlyBusPriorityTeleportToken == teleportToken then
-			Items.EarlyBusPriorityTeleportBusy = false
-		end
-		if not ok then warn("[SVCLUTCHER HUB] early bus: " .. tostring(err)) end
-	end)
-end
-
-function UI.RunAutoEarlyBusJump()
-	if UI.AutoEarlyBusJumpThread then return end
-	UI.JumpBusSearchActive = true
-	UI.JumpBusExitSent = false
-	UI.JumpBusTrackedObject = nil
-	UI.JumpBusSearchStartedAt = os.clock()
-	UI.JumpBusTimerSeen = false
-	UI.LastSlapRoyaleTimerNumber = nil
-	UI.LastSlapRoyaleTimerZeroAt = -math.huge
-	UI.BusSearchCache = {}
-	UI.LastBusSearchAt = 0
-	UI.AutoEarlyBusJumpThread = task.spawn(function()
-		while UI.AutoEarlyBusJumpEnabled do
-			local inBus = UI.IsLocalPlayerInBus()
-			if inBus and not UI.AutoEarlyBusJumpFiredInBus and os.clock() - (UI.LastAutoEarlyBusJumpAt or 0) >= 1 then
-				if UI.FireEarlyBusJump() then
-					UI.AutoEarlyBusJumpFiredInBus = true
-					UI.LastAutoEarlyBusJumpAt = os.clock()
-				end
-			elseif not inBus and not UI.JumpBusExitSent then
-				UI.AutoEarlyBusJumpFiredInBus = false
-			end
-			task.wait(0.15)
-		end
-		UI.AutoEarlyBusJumpThread = nil
-		UI.AutoEarlyBusJumpFiredInBus = false
-		UI.JumpBusSearchActive = false
-		UI.JumpBusTimerSeen = false
-	end)
-end
-
-function UI.SetAutoEarlyBusJump(state, silent)
-	UI.AutoEarlyBusJumpEnabled = state == true
-	if UI.AutoEarlyBusJumpEnabled then
-		UI.JumpBusSearchActive = true
-		UI.JumpBusExitSent = false
-		UI.JumpBusTrackedObject = nil
-		UI.AutoEarlyBusJumpFiredInBus = false
-		UI.JumpBusSearchStartedAt = os.clock()
-		UI.JumpBusTimerSeen = false
-		UI.LastSlapRoyaleTimerNumber = nil
-		UI.LastSlapRoyaleTimerZeroAt = -math.huge
-		UI.BusSearchCache = {}
-		UI.LastBusSearchAt = 0
-		UI.RunAutoEarlyBusJump()
-		if not silent then createNotification("Early Bus Jump", "Auto bus jump enabled.", "Success") end
-	else
-		UI.JumpBusSearchActive = false
-		UI.JumpBusExitSent = false
-		UI.JumpBusTrackedObject = nil
-		UI.AutoEarlyBusJumpFiredInBus = false
-		UI.JumpBusTimerSeen = false
-		if not silent then createNotification("Early Bus YEET", "Auto bus jump disabled.") end
-	end
-end
-
+--==================================================================
+-- Teleport side menu
+--==================================================================
 ;(function()
 	local ItemTeleportNames = {
 		"True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion", "Frog Potion",
 		"Sphere of Fury", "Tomahawk", "Gravitation Shard", "Healing Potion", "First Aid Kit", "Cube of Ice",
-		"Bomb", "Bombs", "Bandage", "Apple", "Forcefield Crystal", "Lightning Potion", "Meteor Crate"
+		"Bomb", "Bombs", "Bandage", "Apple", "Forcefield Crystal", "Lightning Potion", "Meteor Crate",
 	}
-
-	local GenericTeleportItemNames = {
+	local GenericNames = {
 		[""] = true, part = true, meshpart = true, union = true, handle = true, root = true,
 		primarypart = true, humanoidrootpart = true, hitbox = true, touch = true, prompt = true,
-		pickup = true, collectible = true, item = true, items = true, drops = true, loot = true
+		pickup = true, collectible = true, item = true, items = true, drops = true, loot = true,
 	}
 
-	local function addTeleportItemName(list, seen, itemName)
-		itemName = tostring(itemName or "")
-		if itemName == "" then return end
-		local key = Utility.NormalizeName(itemName)
+	local function addName(list, seen, name)
+		name = tostring(name or "")
+		if name == "" then return end
+		local key = normalizeName(name)
 		if seen[key] then return end
 		seen[key] = true
-		table.insert(list, itemName)
+		table.insert(list, name)
 	end
 
-	local function getCanonicalTeleportItemName(candidateName)
+	local function canonicalName(candidate)
 		for _, itemName in ipairs(ItemTeleportNames) do
-			if strictItemNameMatches(candidateName, itemName) then return itemName end
-		end
-		for _, itemName in ipairs(itemNames) do
-			if strictItemNameMatches(candidateName, itemName) then return itemName end
+			if strictItemNameMatches(candidate, itemName) then return itemName end
 		end
 		return nil
 	end
 
-	local function isGoodDynamicTeleportItemName(itemName)
-		local normalized = Utility.NormalizeName(itemName)
-		return not GenericTeleportItemNames[normalized] and normalized ~= ""
+	local function goodDynamicName(name)
+		local normalized = normalizeName(name)
+		return not GenericNames[normalized] and normalized ~= ""
 	end
 
-	local function getDynamicTeleportItemName(object)
+	local function dynamicName(object)
 		local current = object
 		while current and current ~= workspace do
-			local canonical = getCanonicalTeleportItemName(current.Name)
+			local canonical = canonicalName(current.Name)
 			if canonical then return canonical end
 			current = current.Parent
 		end
-		local searchRoot = Items.GetSearchRoot()
-		if searchRoot then
+		local root = Items.GetSearchRoot()
+		if root then
 			current = object
-			local topUnderRoot = nil
-			while current and current ~= workspace and current ~= searchRoot do
-				topUnderRoot = current
+			local top = nil
+			while current and current ~= workspace and current ~= root do
+				top = current
 				current = current.Parent
 			end
-			if current == searchRoot and topUnderRoot and isGoodDynamicTeleportItemName(topUnderRoot.Name) then
-				return topUnderRoot.Name
-			end
+			if current == root and top and goodDynamicName(top.Name) then return top.Name end
 		end
 		current = object
 		while current and current ~= workspace do
-			if isGoodDynamicTeleportItemName(current.Name) then return current.Name end
+			if goodDynamicName(current.Name) then return current.Name end
 			current = current.Parent
 		end
 		return nil
 	end
 
-	function getItemTeleportDiscoveryPool() return Items.GetSearchChildren() end
-
-	local function buildItemTeleportMenuNames()
-		local ordered = {}
-		local seen = {}
-		local extra = {}
-		local extraSeen = {}
-		local liveNames = {}
-		for _, itemName in ipairs(ItemTeleportNames) do addTeleportItemName(ordered, seen, itemName) end
-		for _, itemName in ipairs(itemNames) do addTeleportItemName(ordered, seen, itemName) end
-		for _, object in ipairs(getItemTeleportDiscoveryPool()) do
-			local itemName = getDynamicTeleportItemName(object)
-			if itemName then
-				local key = Utility.NormalizeName(itemName)
-				local matchObject = getStrictItemMatchObject(object, itemName) or object
+	local function buildItemRows()
+		local ordered, seen, extra, extraSeen, live = {}, {}, {}, {}, {}
+		for _, itemName in ipairs(ItemTeleportNames) do addName(ordered, seen, itemName) end
+		for _, itemName in ipairs(itemNames) do addName(ordered, seen, itemName) end
+		for _, object in ipairs(Items.GetSearchChildren()) do
+			local name = dynamicName(object)
+			if name then
+				local key = normalizeName(name)
+				local matchObject = getStrictItemMatchObject(object, name) or object
 				if getLiveItemPart(matchObject) or getLiveItemPart(object) then
-					liveNames[key] = true
+					live[key] = true
 					if not seen[key] and not extraSeen[key] then
 						extraSeen[key] = true
-						table.insert(extra, itemName)
+						table.insert(extra, name)
 					end
 				end
 			end
 		end
 		Items.RefreshCrates()
-		if #Items.Crates > 0 then liveNames[Utility.NormalizeName("Meteor Crate")] = true end
-		table.sort(extra, function(left, right)
-			return string.lower(tostring(left)) < string.lower(tostring(right))
-		end)
-		for _, itemName in ipairs(extra) do addTeleportItemName(ordered, seen, itemName) end
-		return ordered, liveNames
+		if #Items.Crates > 0 then live[normalizeName("Meteor Crate")] = true end
+		table.sort(extra, function(a, b) return string.lower(tostring(a)) < string.lower(tostring(b)) end)
+		for _, name in ipairs(extra) do addName(ordered, seen, name) end
+		return ordered, live
 	end
 
-	local function getPlayerTeleportLabel(targetPlayer)
+	local function playerLabel(targetPlayer)
 		if targetPlayer.DisplayName ~= targetPlayer.Name then
 			return targetPlayer.DisplayName .. " (@" .. targetPlayer.Name .. ")"
 		end
 		return targetPlayer.Name
 	end
 
-	local TeleportMenu = {
-		Gui = nil, Window = nil, Rows = nil, TabButtons = {},
-		ActiveTab = Preferences.TeleportMenuTab or "Items",
-		PlayerAddedConnection = nil, PlayerRemovingConnection = nil, Status = nil
-	}
+	local Menu = { Gui = nil, Rows = nil, TabButtons = {}, ActiveTab = Preferences.TeleportMenuTab or "Items", Status = nil }
+	local renderRows
 
-	local renderTeleportMenuRows
-
-	local function getTeleportRows(tabName)
+	local function getRows(tabName)
 		local rows = {}
 		if tabName == "Items" then
-			local itemOrder, liveNames = buildItemTeleportMenuNames()
-			for _, itemName in ipairs(itemOrder) do
-				if liveNames[Utility.NormalizeName(itemName)] then
+			local order, live = buildItemRows()
+			for _, name in ipairs(order) do
+				if live[normalizeName(name)] then
 					table.insert(rows, {
-						Title = itemName,
+						Title = name,
 						Callback = function()
-							if itemName == "Meteor Crate" then
+							if name == "Meteor Crate" then
 								Items.TeleportToCrate()
 							else
-								Items.TeleportTo(itemName)
+								Items.TeleportTo(name)
 							end
-							task.delay(0.6, function()
-								if TeleportMenu.ActiveTab == "Items" then
-									TeleportMenu.LastRowsSignature = nil
-									renderTeleportMenuRows()
-								end
-							end)
 						end,
 					})
 				end
@@ -7565,333 +6268,112 @@ end
 			table.insert(rows, { Title = "Teleport To L0WEST// ♡♡♡♡", Callback = Combat.TeleportToLowestHealthPlayer })
 			for _, targetPlayer in ipairs(Players:GetPlayers()) do
 				if targetPlayer ~= player then
-					table.insert(rows, {
-						Title = getPlayerTeleportLabel(targetPlayer),
-						Callback = function() Combat.TeleportToPlayer(targetPlayer) end,
-					})
+					table.insert(rows, { Title = playerLabel(targetPlayer), Callback = function() Combat.TeleportToPlayer(targetPlayer) end })
 				end
 			end
 		elseif tabName == "Locations" then
 			for _, location in ipairs(Teleport.Locations) do
-				table.insert(rows, {
-					Title = location.Name,
-					Callback = function() Teleport.ToLocation(location.Name, location.Position) end,
-				})
+				table.insert(rows, { Title = location.Name, Callback = function() Teleport.ToLocation(location.Name, location.Position) end })
 			end
 		end
 		return rows
 	end
 
-	local function styleCorner(parent, radius)
-		local corner = Instance.new("UICorner")
-		corner.Name = "Part"
-		corner.CornerRadius = UDim.new(0, radius or 8)
-		corner.Parent = parent
-		return corner
+	local function corner(parent, radius)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, radius or 8)
+		c.Parent = parent
+		return c
 	end
 
-	local function styleStroke(parent, color, transparency)
-		local stroke = Instance.new("UIStroke")
-		stroke.Name = "Part"
-		stroke.Color = color
-		stroke.Thickness = 1
-		stroke.Transparency = transparency or 0.25
-		stroke.Parent = parent
-		return stroke
+	local function stroke(parent, color, transparency)
+		local s = Instance.new("UIStroke")
+		s.Color = color
+		s.Thickness = 1
+		s.Transparency = transparency or 0.25
+		s.Parent = parent
+		return s
 	end
 
-	local MinimizedLauncher = {
-		Active = true, Gui = nil, Container = nil, Button = nil, MainGui = nil, MainRoot = nil,
-		HasSeenMainWindow = false, LastClickAt = 0, LastWindowScanAt = 0, WindowScanInterval = 1.5,
-		Dragging = false, DragMoved = false, DragStart = nil, DragStartPosition = nil
-	}
+	local BG = Color3.fromRGB(3, 9, 5)
+	local PANEL = Color3.fromRGB(7, 18, 11)
+	local ROW = Color3.fromRGB(10, 24, 15)
+	local ROW_HOVER = Color3.fromRGB(0, 44, 20)
+	local ACCENT = Color3.fromRGB(0, 255, 65)
+	local ACCENT_TEXT = Color3.fromRGB(0, 12, 4)
+	local DIM = Color3.fromRGB(0, 150, 45)
+	local TEXT = Color3.fromRGB(190, 255, 205)
+	local FONT = Enum.Font.Code
+	local TAB_LABELS = { Items = "《ITEMS》", Players = "《PLAYERS》", Locations = "《LOCATIONS》" }
 
-	local function getScreenGuiAncestor(object)
-		local current = object
-		while current do
-			if current:IsA("ScreenGui") then return current end
-			current = current.Parent
-		end
-		return nil
-	end
-
-	local function getTopGuiObjectUnderScreen(object, screenGui)
-		local current = object
-		local topObject = object
-		while current and current.Parent and current.Parent ~= screenGui do
-			current = current.Parent
-			if current:IsA("GuiObject") then topObject = current end
-		end
-		return topObject
-	end
-
-	local function isActuallyVisible(object)
-		local current = object
-		while current do
-			if current:IsA("ScreenGui") and current.Enabled == false then return false end
-			if current:IsA("GuiObject") and current.Visible == false then return false end
-			current = current.Parent
-		end
-		return true
-	end
-
-	local function isLauncherDescendant(object)
-		return MinimizedLauncher.Gui and object:IsDescendantOf(MinimizedLauncher.Gui)
-	end
-
-	local function isWindUITitleText(text)
-		text = tostring(text or "")
-		return text == "SVCLUTCHER HUB OP" or text == "$VC|UTCH3R HUB》》》》"
-			or string.find(text, "SVCLUTCHER", 1, true) ~= nil
-			or string.find(text, "$VC|UTCH3R", 1, true) ~= nil
-	end
-
-	local function findWindUIMainWindowInfo()
-		local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
-		if not playerGui then return nil end
-		for _, object in ipairs(playerGui:GetDescendants()) do
-			if not isLauncherDescendant(object)
-				and (object:IsA("TextLabel") or object:IsA("TextButton"))
-				and isWindUITitleText(object.Text) then
-				local screenGui = getScreenGuiAncestor(object)
-				if screenGui then
-					local root = getTopGuiObjectUnderScreen(object, screenGui)
-					local rootSize = root and root.AbsoluteSize or Vector2.new(0, 0)
-					local minimizedBySize = rootSize.X > 0 and rootSize.Y > 0 and (rootSize.X < 280 or rootSize.Y < 180)
-					return { ScreenGui = screenGui, Root = root, Visible = isActuallyVisible(object), Minimized = minimizedBySize }
-				end
-			end
-		end
-		return nil
-	end
-
-	local function setMinimizedLauncherVisible(state)
-		if MinimizedLauncher.Gui then MinimizedLauncher.Gui.Enabled = state == true end
-	end
-
-	local function restoreWindUIWindow()
-		MinimizedLauncher.LastClickAt = os.clock()
-		pcall(function()
-			if MinimizedLauncher.MainGui then MinimizedLauncher.MainGui.Enabled = true end
-		end)
-		pcall(function()
-			if MinimizedLauncher.MainRoot then MinimizedLauncher.MainRoot.Visible = true end
-		end)
-		for _, methodName in ipairs({ "Open", "Show", "Restore", "Maximize", "Unminimize" }) do
-			local method = WindUIWindow and WindUIWindow[methodName]
-			if type(method) == "function" then
-				MinimizedLauncher.CalledOpenMethod = true
-				pcall(method, WindUIWindow)
-				pcall(method)
-			end
-		end
-		local toggleMethod = WindUIWindow and WindUIWindow.Toggle
-		if not MinimizedLauncher.CalledOpenMethod and type(toggleMethod) == "function" then
-			pcall(toggleMethod, WindUIWindow, true)
-		end
-		MinimizedLauncher.CalledOpenMethod = false
-		setMinimizedLauncherVisible(false)
-	end
-
-	local function ensureMinimizedLauncher()
-		if not MinimizedLauncher.Active then return end
-		if MinimizedLauncher.Gui and MinimizedLauncher.Gui.Parent then return end
-		local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
-		if not playerGui then return end
-		local screenGui = Instance.new("ScreenGui")
-		screenGui.Name = "Part"
-		screenGui.ResetOnSpawn = false
-		screenGui.IgnoreGuiInset = false
-		screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		screenGui.DisplayOrder = 999998
-		screenGui.Enabled = false
-		screenGui.Parent = playerGui
-		local container = Instance.new("TextButton")
-		container.Name = "Part"
-		container.AnchorPoint = Vector2.new(0.5, 0)
-		container.Position = UDim2.new(0.5, 0, 0, isTouchDevice and 34 or 26)
-		container.Size = UDim2.fromOffset(isTouchDevice and 74 or 66, isTouchDevice and 48 or 42)
-		container.BackgroundColor3 = Color3.fromRGB(13, 23, 20)
-		container.BackgroundTransparency = 0.06
-		container.BorderSizePixel = 0
-		container.Active = true
-		container.AutoButtonColor = true
-		container.Font = Enum.Font.GothamBlack
-		container.Text = "OP"
-		container.TextColor3 = Color3.fromRGB(236, 255, 240)
-		container.TextSize = isTouchDevice and 20 or 18
-		container.Parent = screenGui
-		styleCorner(container, 12)
-		styleStroke(container, Color3.fromRGB(92, 210, 128), 0.16)
-		container.InputBegan:Connect(function(input)
-			if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
-			MinimizedLauncher.Dragging = true
-			MinimizedLauncher.DragMoved = false
-			MinimizedLauncher.DragStart = input.Position
-			MinimizedLauncher.DragStartPosition = container.Position
-		end)
-		container.InputChanged:Connect(function(input)
-			if not MinimizedLauncher.Dragging then return end
-			if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
-			local dragStart = MinimizedLauncher.DragStart
-			local startPosition = MinimizedLauncher.DragStartPosition
-			if not dragStart or not startPosition then return end
-			local delta = input.Position - dragStart
-			if math.abs(delta.X) > 4 or math.abs(delta.Y) > 4 then MinimizedLauncher.DragMoved = true end
-			container.Position = UDim2.new(
-				startPosition.X.Scale,
-				startPosition.X.Offset + delta.X,
-				startPosition.Y.Scale,
-				startPosition.Y.Offset + delta.Y
-			)
-		end)
-		container.InputEnded:Connect(function(input)
-			if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
-			local wasDragging = MinimizedLauncher.Dragging
-			local wasMoved = MinimizedLauncher.DragMoved
-			MinimizedLauncher.Dragging = false
-			MinimizedLauncher.DragStart = nil
-			MinimizedLauncher.DragStartPosition = nil
-			if wasDragging and not wasMoved then restoreWindUIWindow() end
-		end)
-		MinimizedLauncher.Gui = screenGui
-		MinimizedLauncher.Container = container
-		MinimizedLauncher.Button = container
-		registerHubGui(screenGui)
-	end
-
-	local function refreshMinimizedLauncher()
-		if not MinimizedLauncher.Active then return end
-		local now = os.clock()
-		local info = nil
-		if MinimizedLauncher.MainGui and MinimizedLauncher.MainRoot then
-			info = {
-				ScreenGui = MinimizedLauncher.MainGui,
-				Root = MinimizedLauncher.MainRoot,
-				Visible = isActuallyVisible(MinimizedLauncher.MainRoot),
-				Minimized = MinimizedLauncher.MainRoot.AbsoluteSize.X > 0
-					and MinimizedLauncher.MainRoot.AbsoluteSize.Y > 0
-					and (MinimizedLauncher.MainRoot.AbsoluteSize.X < 280 or MinimizedLauncher.MainRoot.AbsoluteSize.Y < 180),
-			}
-		elseif now - (MinimizedLauncher.LastWindowScanAt or 0) >= (MinimizedLauncher.WindowScanInterval or 1.5) then
-			MinimizedLauncher.LastWindowScanAt = now
-			info = findWindUIMainWindowInfo()
-		end
-		if info then
-			MinimizedLauncher.MainGui = info.ScreenGui
-			MinimizedLauncher.MainRoot = info.Root
-			MinimizedLauncher.HasSeenMainWindow = true
-			registerHubGui(info.ScreenGui)
-			local showLauncher = (info.Visible == false or info.Minimized == true) and os.clock() - MinimizedLauncher.LastClickAt > 0.4
-			if showLauncher then ensureMinimizedLauncher() end
-			setMinimizedLauncherVisible(showLauncher)
-		elseif MinimizedLauncher.HasSeenMainWindow then
-			local showLauncher = os.clock() - MinimizedLauncher.LastClickAt > 0.4
-			if showLauncher then ensureMinimizedLauncher() end
-			setMinimizedLauncherVisible(showLauncher)
-		end
-	end
-
-	task.spawn(function()
-		while MinimizedLauncher.Active do
-			refreshMinimizedLauncher()
-			task.wait(0.75)
-		end
-	end)
-
-	local TERM_BG = Color3.fromRGB(3, 9, 5)
-	local TERM_PANEL = Color3.fromRGB(7, 18, 11)
-	local TERM_ROW = Color3.fromRGB(10, 24, 15)
-	local TERM_ROW_HOVER = Color3.fromRGB(0, 44, 20)
-	local TERM_ACCENT = Color3.fromRGB(0, 255, 65)
-	local TERM_ACCENT_TEXT = Color3.fromRGB(0, 12, 4)
-	local TERM_DIM = Color3.fromRGB(0, 150, 45)
-	local TERM_TEXT = Color3.fromRGB(190, 255, 205)
-	local TERM_FONT = Enum.Font.Code
-
-	local TELEPORT_TAB_LABELS = { Items = "《ITEMS》", Players = "《PLAYERS》", Locations = "《LOCATIONS》" }
-
-	local function addTermStroke(parent, color, transparency, thickness)
-		local stroke = Instance.new("UIStroke")
-		stroke.Name = "Part"
-		stroke.Color = color
-		stroke.Thickness = thickness or 1
-		stroke.Transparency = transparency or 0.2
-		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		stroke.Parent = parent
-		return stroke
-	end
-
-	local function updateTeleportMenuTabs()
-		for tabName, button in pairs(TeleportMenu.TabButtons) do
-			local active = tabName == TeleportMenu.ActiveTab
-			button.Text = TELEPORT_TAB_LABELS[tabName] or ("《" .. string.upper(tostring(tabName)) .. "》")
-			button.BackgroundColor3 = active and TERM_ACCENT or TERM_PANEL
-			button.TextColor3 = active and TERM_ACCENT_TEXT or TERM_DIM
-			local stroke = button:FindFirstChildOfClass("UIStroke")
-			if stroke then
-				stroke.Color = active and TERM_ACCENT or TERM_DIM
-				stroke.Transparency = active and 0.05 or 0.6
+	local function updateTabs()
+		for tabName, button in pairs(Menu.TabButtons) do
+			local active = tabName == Menu.ActiveTab
+			button.Text = TAB_LABELS[tabName] or ("《" .. string.upper(tostring(tabName)) .. "》")
+			button.BackgroundColor3 = active and ACCENT or PANEL
+			button.TextColor3 = active and ACCENT_TEXT or DIM
+			local s = button:FindFirstChildOfClass("UIStroke")
+			if s then
+				s.Color = active and ACCENT or DIM
+				s.Transparency = active and 0.05 or 0.6
 			end
 		end
 	end
 
-	function renderTeleportMenuRows()
-		if not TeleportMenu.Rows then return end
-		updateTeleportMenuTabs()
-		local rows = getTeleportRows(TeleportMenu.ActiveTab)
-		local signatureParts = { TeleportMenu.ActiveTab }
-		for _, row in ipairs(rows) do table.insert(signatureParts, tostring(row.Title)) end
-		local signature = table.concat(signatureParts, "|")
-		if TeleportMenu.Status then
-			TeleportMenu.Status.Text = string.format("> %s // %02d TARGETS // LINK OK", string.upper(TeleportMenu.ActiveTab), #rows)
+	function renderRows()
+		if not Menu.Rows then return end
+		updateTabs()
+		local rows = getRows(Menu.ActiveTab)
+		local parts = { Menu.ActiveTab }
+		for _, row in ipairs(rows) do table.insert(parts, tostring(row.Title)) end
+		local signature = table.concat(parts, "|")
+		if Menu.Status then
+			Menu.Status.Text = string.format("> %s // %02d TARGETS // LINK OK", string.upper(Menu.ActiveTab), #rows)
 		end
-		if TeleportMenu.LastRowsSignature == signature then return end
-		TeleportMenu.LastRowsSignature = signature
-		for _, child in ipairs(TeleportMenu.Rows:GetChildren()) do
+		if Menu.LastSignature == signature then return end
+		Menu.LastSignature = signature
+		for _, child in ipairs(Menu.Rows:GetChildren()) do
 			if child:IsA("TextButton") then child:Destroy() end
 		end
-		local rowHeight = isTouchDevice and 44 or 36
+		local height = isTouchDevice and 44 or 36
 		for index, row in ipairs(rows) do
 			local button = Instance.new("TextButton")
-			button.Name = "Part"
 			button.LayoutOrder = index
-			button.Size = UDim2.new(1, 0, 0, rowHeight)
-			button.BackgroundColor3 = TERM_ROW
+			button.Size = UDim2.new(1, 0, 0, height)
+			button.BackgroundColor3 = ROW
 			button.BackgroundTransparency = 0.15
 			button.BorderSizePixel = 0
 			button.AutoButtonColor = false
-			button.Font = TERM_FONT
+			button.Font = FONT
 			button.Text = string.format("> [%02d] %s", index, string.upper(tostring(row.Title or "TELEPORT")))
-			button.TextColor3 = TERM_TEXT
+			button.TextColor3 = TEXT
 			button.TextSize = isTouchDevice and 13 or 12
 			button.TextXAlignment = Enum.TextXAlignment.Left
 			button.TextTruncate = Enum.TextTruncate.AtEnd
-			button.Parent = TeleportMenu.Rows
-			styleCorner(button, 4)
-			addTermStroke(button, TERM_DIM, 0.7)
+			button.Parent = Menu.Rows
+			corner(button, 4)
+			stroke(button, DIM, 0.7)
 			local padding = Instance.new("UIPadding")
-			padding.Name = "Part"
 			padding.PaddingLeft = UDim.new(0, 10)
 			padding.PaddingRight = UDim.new(0, 8)
 			padding.Parent = button
 			button.MouseEnter:Connect(function()
-				button.BackgroundColor3 = TERM_ROW_HOVER
+				button.BackgroundColor3 = ROW_HOVER
 				button.BackgroundTransparency = 0
-				button.TextColor3 = TERM_ACCENT
+				button.TextColor3 = ACCENT
 			end)
 			button.MouseLeave:Connect(function()
-				button.BackgroundColor3 = TERM_ROW
+				button.BackgroundColor3 = ROW
 				button.BackgroundTransparency = 0.15
-				button.TextColor3 = TERM_TEXT
+				button.TextColor3 = TEXT
 			end)
 			button.Activated:Connect(function()
-				button.BackgroundColor3 = TERM_ACCENT
-				button.TextColor3 = TERM_ACCENT_TEXT
+				button.BackgroundColor3 = ACCENT
+				button.TextColor3 = ACCENT_TEXT
 				task.delay(0.12, function()
 					if button.Parent then
-						button.BackgroundColor3 = TERM_ROW_HOVER
-						button.TextColor3 = TERM_ACCENT
+						button.BackgroundColor3 = ROW_HOVER
+						button.TextColor3 = ACCENT
 					end
 				end)
 				safeTask(row.Callback)
@@ -7899,345 +6381,209 @@ end
 		end
 	end
 
-	local function closeTeleportSideMenu(skipPreferenceSave)
-		if not skipPreferenceSave then
+	local function closeMenu(skipSave)
+		if not skipSave then
 			Preferences.TeleportMenuOpen = false
 			queueSavePreferences()
 		end
-		if TeleportMenu.PlayerAddedConnection then
-			TeleportMenu.PlayerAddedConnection:Disconnect()
-			TeleportMenu.PlayerAddedConnection = nil
-		end
-		if TeleportMenu.PlayerRemovingConnection then
-			TeleportMenu.PlayerRemovingConnection:Disconnect()
-			TeleportMenu.PlayerRemovingConnection = nil
-		end
-		if TeleportMenu.Gui then TeleportMenu.Gui:Destroy() end
-		TeleportMenu.Gui = nil
-		TeleportMenu.Window = nil
-		TeleportMenu.Rows = nil
-		TeleportMenu.Status = nil
-		TeleportMenu.TabButtons = {}
-		TeleportMenu.LastRowsSignature = nil
+		if Menu.Gui then Menu.Gui:Destroy() end
+		Menu.Gui = nil
+		Menu.Rows = nil
+		Menu.Status = nil
+		Menu.TabButtons = {}
+		Menu.LastSignature = nil
 	end
 
-	local function openTeleportSideMenu()
-		local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+	local function openMenu()
+		local playerGui = player:FindFirstChildOfClass("PlayerGui")
 		if not playerGui then return end
-		if TeleportMenu.Gui and TeleportMenu.Gui.Parent then
-			TeleportMenu.Gui.Enabled = true
+		if Menu.Gui and Menu.Gui.Parent then
+			Menu.Gui.Enabled = true
 			Preferences.TeleportMenuOpen = true
 			queueSavePreferences()
-			renderTeleportMenuRows()
+			renderRows()
 			return
 		end
-		closeTeleportSideMenu(true)
+		closeMenu(true)
 		local viewport = getViewportSize()
 		local width = isTouchDevice and 290 or 322
 		local height = math.clamp(viewport.Y - (isTouchDevice and 112 or 148), 320, isTouchDevice and 430 or 460)
+
 		local screenGui = Instance.new("ScreenGui")
-		screenGui.Name = "Part"
 		screenGui.ResetOnSpawn = false
-		screenGui.IgnoreGuiInset = false
 		screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 		screenGui.Parent = playerGui
+
 		local window = Instance.new("Frame")
-		window.Name = "Part"
 		window.AnchorPoint = Vector2.new(1, 0.5)
 		window.Position = UDim2.new(1, (isTouchDevice and -8 or -14) + 60, 0.5, 0)
 		window.Size = UDim2.fromOffset(width, height)
-		window.BackgroundColor3 = TERM_BG
+		window.BackgroundColor3 = BG
 		window.BackgroundTransparency = 1
 		window.BorderSizePixel = 0
 		window.Parent = screenGui
-		styleCorner(window, 6)
-		addTermStroke(window, TERM_ACCENT, 0.45, 1.5)
-		local scanBar = Instance.new("Frame")
-		scanBar.Name = "Part"
-		scanBar.Size = UDim2.new(1, -4, 0, 2)
-		scanBar.Position = UDim2.fromOffset(2, 2)
-		scanBar.BackgroundColor3 = TERM_ACCENT
-		scanBar.BackgroundTransparency = 0.82
-		scanBar.BorderSizePixel = 0
-		scanBar.ZIndex = 5
-		scanBar.Parent = window
+		corner(window, 6)
+		stroke(window, ACCENT, 0.45)
+
 		local header = Instance.new("Frame")
-		header.Name = "Part"
 		header.Size = UDim2.new(1, 0, 0, 44)
-		header.BackgroundColor3 = TERM_PANEL
+		header.BackgroundColor3 = PANEL
 		header.BackgroundTransparency = 0.1
 		header.BorderSizePixel = 0
 		header.Parent = window
-		styleCorner(header, 6)
+		corner(header, 6)
+
 		local title = Instance.new("TextLabel")
-		title.Name = "Part"
 		title.Position = UDim2.fromOffset(10, 0)
 		title.Size = UDim2.new(1, -50, 1, 0)
 		title.BackgroundTransparency = 1
-		title.Font = TERM_FONT
+		title.Font = FONT
 		title.Text = "《《T3LEP0RT_T3RM1N@L》》"
-		title.TextColor3 = TERM_ACCENT
+		title.TextColor3 = ACCENT
 		title.TextSize = isTouchDevice and 15 or 14
 		title.TextXAlignment = Enum.TextXAlignment.Left
 		title.Parent = header
+
 		local closeButton = Instance.new("TextButton")
-		closeButton.Name = "Part"
 		closeButton.AnchorPoint = Vector2.new(1, 0.5)
 		closeButton.Position = UDim2.new(1, -8, 0.5, 0)
 		closeButton.Size = UDim2.fromOffset(34, 28)
-		closeButton.BackgroundColor3 = TERM_PANEL
+		closeButton.BackgroundColor3 = PANEL
 		closeButton.BorderSizePixel = 0
 		closeButton.AutoButtonColor = false
-		closeButton.Font = TERM_FONT
+		closeButton.Font = FONT
 		closeButton.Text = "[X]"
-		closeButton.TextColor3 = TERM_DIM
+		closeButton.TextColor3 = DIM
 		closeButton.TextSize = 13
 		closeButton.Parent = header
-		styleCorner(closeButton, 4)
-		addTermStroke(closeButton, TERM_DIM, 0.6)
+		corner(closeButton, 4)
+		stroke(closeButton, DIM, 0.6)
 		closeButton.MouseEnter:Connect(function()
 			closeButton.BackgroundColor3 = Color3.fromRGB(80, 0, 0)
 			closeButton.TextColor3 = Color3.fromRGB(255, 110, 110)
 		end)
 		closeButton.MouseLeave:Connect(function()
-			closeButton.BackgroundColor3 = TERM_PANEL
-			closeButton.TextColor3 = TERM_DIM
+			closeButton.BackgroundColor3 = PANEL
+			closeButton.TextColor3 = DIM
 		end)
+
 		local tabBar = Instance.new("Frame")
-		tabBar.Name = "Part"
 		tabBar.Position = UDim2.fromOffset(10, 50)
 		tabBar.Size = UDim2.new(1, -20, 0, 28)
 		tabBar.BackgroundTransparency = 1
 		tabBar.Parent = window
 		local tabLayout = Instance.new("UIListLayout")
-		tabLayout.Name = "Part"
 		tabLayout.FillDirection = Enum.FillDirection.Horizontal
-		tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
 		tabLayout.Padding = UDim.new(0, 5)
 		tabLayout.Parent = tabBar
-		TeleportMenu.TabButtons = {}
+
 		for index, tabName in ipairs({ "Items", "Players", "Locations" }) do
 			local tabButton = Instance.new("TextButton")
-			tabButton.Name = "Part"
 			tabButton.LayoutOrder = index
 			tabButton.Size = UDim2.new(1 / 3, -4, 1, 0)
-			tabButton.BackgroundColor3 = TERM_PANEL
+			tabButton.BackgroundColor3 = PANEL
 			tabButton.BorderSizePixel = 0
 			tabButton.AutoButtonColor = false
-			tabButton.Font = TERM_FONT
-			tabButton.Text = TELEPORT_TAB_LABELS[tabName]
-			tabButton.TextColor3 = TERM_DIM
+			tabButton.Font = FONT
+			tabButton.Text = TAB_LABELS[tabName]
+			tabButton.TextColor3 = DIM
 			tabButton.TextSize = isTouchDevice and 12 or 11
 			tabButton.TextTruncate = Enum.TextTruncate.AtEnd
 			tabButton.Parent = tabBar
-			styleCorner(tabButton, 4)
-			addTermStroke(tabButton, TERM_DIM, 0.6)
-			TeleportMenu.TabButtons[tabName] = tabButton
+			corner(tabButton, 4)
+			stroke(tabButton, DIM, 0.6)
+			Menu.TabButtons[tabName] = tabButton
 			tabButton.Activated:Connect(function()
-				TeleportMenu.ActiveTab = tabName
+				Menu.ActiveTab = tabName
 				Preferences.TeleportMenuTab = tabName
-				TeleportMenu.LastRowsSignature = nil
+				Menu.LastSignature = nil
 				queueSavePreferences()
-				renderTeleportMenuRows()
+				renderRows()
 			end)
 		end
+
 		local rows = Instance.new("ScrollingFrame")
-		rows.Name = "Part"
 		rows.Position = UDim2.fromOffset(10, 84)
 		rows.Size = UDim2.new(1, -20, 1, -118)
 		rows.BackgroundTransparency = 1
 		rows.BorderSizePixel = 0
 		rows.ScrollBarThickness = isTouchDevice and 6 or 4
-		rows.ScrollBarImageColor3 = TERM_ACCENT
+		rows.ScrollBarImageColor3 = ACCENT
 		rows.CanvasSize = UDim2.fromOffset(0, 0)
 		rows.AutomaticCanvasSize = Enum.AutomaticSize.Y
 		rows.ScrollingDirection = Enum.ScrollingDirection.Y
 		rows.Parent = window
 		local rowLayout = Instance.new("UIListLayout")
-		rowLayout.Name = "Part"
-		rowLayout.SortOrder = Enum.SortOrder.LayoutOrder
 		rowLayout.Padding = UDim.new(0, 5)
 		rowLayout.Parent = rows
 		local rowPadding = Instance.new("UIPadding")
-		rowPadding.Name = "Part"
 		rowPadding.PaddingBottom = UDim.new(0, 6)
 		rowPadding.Parent = rows
+
 		local footer = Instance.new("Frame")
-		footer.Name = "Part"
 		footer.AnchorPoint = Vector2.new(0, 1)
 		footer.Position = UDim2.new(0, 10, 1, -8)
 		footer.Size = UDim2.new(1, -20, 0, 18)
 		footer.BackgroundTransparency = 1
 		footer.Parent = window
 		local status = Instance.new("TextLabel")
-		status.Name = "Part"
 		status.Size = UDim2.fromScale(1, 1)
 		status.BackgroundTransparency = 1
-		status.Font = TERM_FONT
+		status.Font = FONT
 		status.Text = "> BOOTING..."
-		status.TextColor3 = TERM_DIM
+		status.TextColor3 = DIM
 		status.TextSize = isTouchDevice and 12 or 11
 		status.TextXAlignment = Enum.TextXAlignment.Left
 		status.Parent = footer
-		closeButton.Activated:Connect(function() closeTeleportSideMenu(false) end)
-		TeleportMenu.Gui = screenGui
-		TeleportMenu.Window = window
-		TeleportMenu.Rows = rows
-		TeleportMenu.Status = status
-		TeleportMenu.ActiveTab = Preferences.TeleportMenuTab or TeleportMenu.ActiveTab or "Items"
-		TeleportMenu.LastRowsSignature = nil
+
+		closeButton.Activated:Connect(function() closeMenu(false) end)
+
+		Menu.Gui = screenGui
+		Menu.Rows = rows
+		Menu.Status = status
+		Menu.ActiveTab = Preferences.TeleportMenuTab or "Items"
+		Menu.LastSignature = nil
 		Preferences.TeleportMenuOpen = true
 		queueSavePreferences()
 		registerHubGui(screenGui)
-		renderTeleportMenuRows()
+		renderRows()
+
 		TweenService:Create(window, TweenInfo.new(0.26, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
 			Position = UDim2.new(1, isTouchDevice and -8 or -14, 0.5, 0),
 			BackgroundTransparency = 0.06,
 		}):Play()
-		task.spawn(function()
-			while screenGui.Parent do
-				scanBar.Position = UDim2.fromOffset(2, 2)
-				TweenService:Create(scanBar, TweenInfo.new(2.6, Enum.EasingStyle.Linear), {
-					Position = UDim2.new(0, 2, 1, -4),
-				}):Play()
-				task.wait(2.9)
+
+		Ticker.Add("menuclock", 0.5, function()
+			if not screenGui.Parent then
+				Ticker.Remove("menuclock")
+				return
 			end
+			title.Text = title.Text:find("_", 1, true) and "《《T3LEP0RT_T3RM1N@L》》" or "《《T3LEP0RT_T3RM1N@L》》 _"
 		end)
-		task.spawn(function()
-			local cursorOn = true
-			while screenGui.Parent do
-				title.Text = cursorOn and "《《T3LEP0RT_T3RM1N@L》》 _" or "《《T3LEP0RT_T3RM1N@L》》"
-				cursorOn = not cursorOn
-				task.wait(0.5)
+
+		Ticker.Add("menurefresh", 3, function()
+			if not screenGui.Parent then
+				Ticker.Remove("menurefresh")
+				return
 			end
+			if Menu.ActiveTab == "Items" then renderRows() end
 		end)
-		TeleportMenu.PlayerAddedConnection = Players.PlayerAdded:Connect(function()
-			if TeleportMenu.ActiveTab == "Players" then task.defer(renderTeleportMenuRows) end
+
+		Players.PlayerAdded:Connect(function()
+			if Menu.ActiveTab == "Players" then task.defer(renderRows) end
 		end)
-		TeleportMenu.PlayerRemovingConnection = Players.PlayerRemoving:Connect(function()
-			if TeleportMenu.ActiveTab == "Players" then task.defer(renderTeleportMenuRows) end
-		end)
-		task.spawn(function()
-			while TeleportMenu.Gui == screenGui and screenGui.Parent do
-				if TeleportMenu.ActiveTab == "Items" then renderTeleportMenuRows() end
-				task.wait(3)
-			end
+		Players.PlayerRemoving:Connect(function()
+			if Menu.ActiveTab == "Players" then task.defer(renderRows) end
 		end)
 	end
 
-	UI.OpenTeleportMenu = openTeleportSideMenu
-	UI.CloseTeleportSideMenu = closeTeleportSideMenu
+	UI.OpenTeleportMenu = openMenu
+	UI.CloseTeleportSideMenu = closeMenu
 end)()
 
-function UI.GetRecommendedFeatureState(key)
-	if key == "ExpandHitbox" then return Combat.HitboxExpanded == true
-	elseif key == "VisualizeHitboxes" then return Combat.HitboxVisible == true
-	elseif key == "SlapAura" then return Combat.SlapAuraEnabled == true
-	elseif key == "AutoCollect" then return Items.AutoCollectEnabled == true
-	elseif key == "AutoPermanentItems" then return autoPermanentEnabled == true
-	elseif key == "AutoPickup" then return Items.AutoPickupEnabled == true
-	elseif key == "AutoHeal" then return autoHealEnabled == true
-	elseif key == "EarlyAutoCollect" then return Items.EarlyAutoCollectEnabled == true
-	elseif key == "EarlyBusJump" then return UI.AutoEarlyBusJumpEnabled == true
-	elseif key == "InfiniteJump" then return UI.InfiniteJumpEnabled == true
-	elseif key == "AntiRagdoll" then return Combat.AntiSlapEnabled == true
-	elseif key == "AutoSort" then return autoSortEnabled == true
-	elseif key == "PlayerESP" then return ESP.Enabled == true
-	elseif key == "ItemESP" then return ItemESP.Enabled == true
-	elseif key == "AutoRejoin" then return UI.AutoRejoinEnabled == true
-	elseif key == "AutoSlap" then return Combat.AutoGloveTapEnabled == true
-	elseif key == "FastCollectCrates" then return Items.FastCollectCratesEnabled == true
-	elseif key == "CrateAura" then return Items.CrateAuraEnabled == true
-	elseif key == "AntiStaff" then return Anti.StaffEnabled == true
-	elseif key == "HideUnderMap" then return Anti.HideUnderMapEnabled == true
-	elseif key == "DisableNotifications" then return NotificationsDisabled == true
-	elseif key == "InstantLand" then return UI.InstantLandEnabled == true
-	elseif key == "SlapAuraRange" then return Combat.SlapAuraRangePart ~= nil
-	elseif key == "AutoWin" then return Combat.AutoWinEnabled == true
-	elseif key == "KillPlayer" then return Combat.KillTeleportEnabled == true
-	elseif key == "AutoBombBus" then return Items.AutoBombBusEnabled == true
-	elseif key == "AutoGotoCrate" then return Items.AutoGotoCrateEnabled == true
-	elseif key == "GetAllItems" then return Items.GetAllItemsEnabled == true
-	elseif key == "AntiAcid" then return Anti.AntiAcidEnabled == true
-	elseif key == "AntiLava" then return Anti.AntiLavaEnabled == true
-	elseif key == "AntiAcidLava" then return Anti.AcidLavaEnabled == true
-	elseif key == "AntiCubeOfDeath" then return Anti.AntiCubeOfDeathEnabled == true
-	elseif key == "RemoveZoneEffect" then return Anti.RemoveZoneEffectEnabled == true
-	elseif key == "DeleteAllSeats" then return Anti.DeleteAllSeatsEnabled == true
-	elseif key == "SpeedBoost" then return UI.SpeedBoostEnabled == true
-	elseif key == "ZoneCenterPush" then return Anti.ZoneCenterPushEnabled == true
-	elseif key == "HideUsername" then return UI.HideUsernameEnabled == true
-	elseif key == "WalkSpeed" then return Speed.Enabled == true
-	end
-	local toggle = UI.ToggleRefs[key]
-	if toggle and toggle.Get then return toggle.Get() == true end
-	return nil
-end
-
-function UI.SetToggleByKey(key, value, fireCallback, options)
-	options = options or {}
-	local desired = value == true
-	local attempts = 0
-	local maxAttempts = options.MaxAttempts or 10
-	local retryDelay = options.RetryDelay or 0.2
-	local checkFeatureState = options.CheckFeatureState ~= false
-	local function needsRetry(toggle)
-		if not checkFeatureState then return false end
-		local featureState = UI.GetRecommendedFeatureState(key)
-		if featureState ~= nil and featureState ~= desired then return true end
-		if toggle and toggle.Get and toggle.Get() ~= desired then return true end
-		return false
-	end
-	local function apply()
-		attempts += 1
-		local toggle = UI.ToggleRefs[key]
-		if toggle and toggle.Set then
-			toggle.Set(desired, fireCallback ~= false, options.Silent == true)
-			if toggle.Sync then toggle.Sync() end
-			if attempts < maxAttempts then
-				task.delay(retryDelay, function()
-					local latestToggle = UI.ToggleRefs[key]
-					if latestToggle and needsRetry(latestToggle) then
-						apply()
-					elseif latestToggle and latestToggle.Sync then
-						latestToggle.Sync()
-					end
-				end)
-			end
-			return
-		end
-		if attempts < maxAttempts then task.delay(0.15, apply) end
-	end
-	apply()
-end
-
-function UI.SetRecommendedSettings(state, silent)
-	local enabled = state == true
-	local function setToggle(key, value, fireCallback, options)
-		options = options or {}
-		options.Silent = silent == true
-		UI.SetToggleByKey(key, value, fireCallback, options)
-	end
-	setToggle("SlapAura", enabled)
-	setToggle("AutoHeal", enabled)
-	setToggle("AntiRagdoll", enabled)
-	setToggle("AutoSort", enabled)
-	setToggle("PlayerESP", enabled)
-	setToggle("ItemESP", enabled)
-	setToggle("AutoRejoin", enabled)
-	if enabled then
-		setToggle("EarlyBusJump", true, false, { CheckFeatureState = false })
-		UI.SetAutoEarlyBusJump(true, true)
-		UI.OpenTeleportMenu()
-	else
-		setToggle("EarlyBusJump", false, false, { CheckFeatureState = false })
-		UI.SetAutoEarlyBusJump(false, true)
-		UI.CloseTeleportSideMenu(false)
-	end
-	task.delay(0.2, syncAllToggleVisuals)
-	task.delay(0.8, syncAllToggleVisuals)
-end
-
+--==================================================================
+-- Theme apply
+--==================================================================
 local function applyTheme(themeName, silent)
 	themeName = tostring(themeName or "Matrix")
 	local ok = pcall(function()
@@ -8248,14 +6594,17 @@ local function applyTheme(themeName, silent)
 		end
 	end)
 	if not ok then
-		if not silent then createNotification("Theme", "This WindUI build did not expose a theme setter.", "Warning") end
+		if not silent then createNotification("Theme", "Theme setter unavailable.", "Warning") end
 		return
 	end
 	Preferences.Theme = themeName
 	queueSavePreferences()
-	if not silent then createNotification("Theme", "Theme changed to " .. themeName .. ".", "Success") end
+	if not silent then createNotification("Theme", "Theme: " .. themeName, "Success") end
 end
 
+--==================================================================
+-- Tabs
+--==================================================================
 AddButton(TabMain, "Get Code + Go Barn", "GOTO LAB ENTERS CODE", "hash", Main.GetCodeGoBarn)
 AddButton(TabMain, "Open Lab + Teleport", "READS CODE, TELEPORTS LEFT OF DOOR, ENTERS IT", "door-open", Main.OpenLabAndTeleport)
 AddButton(TabMain, "Open Bunker", "READS CODE AND ENTERS IT NO TELEPORT", "door-closed", Main.OpenBunker)
@@ -8273,10 +6622,8 @@ AddToggle(TabMain, "mr ducks his settings", "Slap Aura, ESP, anti-ragdoll, sorti
 
 local _, autoCollectRef = AddToggle(TabItems, "Auto collect", "GETS ITEMS AFTER U JUMPED", false, Items.SetAutoCollect, "AutoCollect")
 Items.AutoCollectToggle = autoCollectRef
-
 local _, autoPickupRef = AddToggle(TabItems, "Auto pick up", "AUTO PICK UP ARE U DUMMY?", true, Items.SetAutoPickup, "AutoPickup")
 Items.AutoPickupToggle = autoPickupRef
-
 AddToggle(TabItems, "Auto Heal", "AUTO HEAL U KNOW BRO", false, Items.SetAutoHeal, "AutoHeal")
 AddToggle(TabItems, "Auto Sort", "WELL THIS IS BETA", false, Items.SetAutoSort, "AutoSort")
 local _, permanentRef = AddToggle(TabItems, "Auto Use Permanent Items", "Uses permanent ITEMS ARE U DUMB", true, Items.SetAutoPermanentItems, "AutoPermanentItems")
@@ -8311,8 +6658,48 @@ Combat.KillTargetDropdown = AddDropdown(TabCombat, "Target", "PICK WHO KILL PLAY
 AddToggle(TabCombat, "Kill Player (Can cause kicks)", "TELEPORTS ON THE TARGET OVER AND OVER", false, Combat.SetKillPlayer, "KillPlayer")
 
 AddButton(TabBETA, "Collect Crates", "Teleports under each crate and collects them in order USELESS", "box", Items.CollectCrates)
-AddToggle(TabBETA, "Auto collect crates", "Rapidly slaps tracked meteor crates USELESS", false, Items.SetFastCollectCrates, "FastCollectCrates")
-AddToggle(TabBETA, "Crate Aura", "Slaps nearby meteor crates without teleporting USELESS", false, Items.SetCrateAura, "CrateAura")
+AddToggle(TabBETA, "Auto collect crates", "Rapidly slaps tracked meteor crates USELESS", false, function(state, silent)
+	Items.FastCollectCratesEnabled = state == true
+	if state then
+		Items.StartCrateWatcher()
+		if not Ticker.Has("fastcrates") then
+			Ticker.Add("fastcrates", Items.FastCollectCratesInterval, function()
+				if Items.CollectCratesBusy then return end
+				local root = Net.GetRoot()
+				if not root then return end
+				Items.ScanCratesNow()
+				for _, crate in ipairs(Items.Crates) do
+					local part = Items.GetCratePart(crate)
+					if part and (part.Position - root.Position).Magnitude <= 60 then Items.SlapCrate(part) end
+				end
+			end)
+		end
+		if not silent then createNotification("Auto collect crates", "Enabled.", "Success") end
+	else
+		Ticker.Remove("fastcrates")
+		if not silent then createNotification("Auto collect crates", "Disabled.") end
+	end
+end, "FastCollectCrates")
+AddToggle(TabBETA, "Crate Aura", "Slaps nearby meteor crates without teleporting USELESS", false, function(state, silent)
+	Items.CrateAuraEnabled = state == true
+	if state then
+		Items.StartCrateWatcher()
+		if not Ticker.Has("crateaura") then
+			Ticker.Add("crateaura", Items.CrateAuraInterval, function()
+				local root = Net.GetRoot()
+				if not root then return end
+				for _, crate in ipairs(Items.Crates) do
+					local part = Items.GetCratePart(crate)
+					if part and (part.Position - root.Position).Magnitude <= 26 then Items.SlapCrate(part) end
+				end
+			end)
+		end
+		if not silent then createNotification("Crate Aura", "Enabled.", "Success") end
+	else
+		Ticker.Remove("crateaura")
+		if not silent then createNotification("Crate Aura", "Disabled.") end
+	end
+end, "CrateAura")
 local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect", "10 9 8 7 6 5 4 SLOOOOORP OOH DELICIOUS ITEMS", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
 Items.EarlyAutoCollectToggle = earlyCollectRef
 
@@ -8320,7 +6707,7 @@ AddButton(TabSafety, "Auto optimize cooldown settings", "Checks ping and updates
 AddToggle(TabSafety, "Anti-Staff", "Leaves when recording keywords detected FUCKING TENCELL", false, Anti.SetStaffEnabled, "AntiStaff")
 AddToggle(TabSafety, "Hide under map", "Hides your character below the map DUMMY", false, Anti.SetHideUnderMap, "HideUnderMap")
 AddToggle(TabSafety, "Anti-Ragdoll / Anti-Slap", "Invisible cage on knockback ANTI RAGGDOLL", false, Combat.SetAntiSlap, "AntiRagdoll")
-AddToggle(TabSafety, "Anti Acid", "DELETES THE ACID FOLDERS SO IT CANT KILL U", false, Anti.SetAntiAcid, "AntiAcid")
+AddToggle(TabSafety, "Anti Acid", "DELETES ACID FOLDERS SO IT CANT KILL U", false, Anti.SetAntiAcid, "AntiAcid")
 AddToggle(TabSafety, "Anti Lava", "DELETES EVERY LAVA PART", false, Anti.SetAntiLava, "AntiLava")
 AddToggle(TabSafety, "Anti-Acid & Lava covers", "INVISIBLE FLOOR OVER ACID AND VOLCANO", false, Anti.SetAcidLava, "AntiAcidLava")
 AddToggle(TabSafety, "Anti Cube of Death", "DELETES CUBE OF DEATH PARTS", false, Anti.SetAntiCubeOfDeath, "AntiCubeOfDeath")
@@ -8334,7 +6721,7 @@ AddToggle(TabSafety, "Hide Username", "REPLACES UR NAME WITH ... IN GUIS", false
 AddButton(TabSettings, "Reset to default settings?", "Resets custom strikes, teleport debounce, and F lock", "rotate-ccw", function()
 	Teleport.ResetCustomSettings()
 	UI.SyncCustomSettingInputVisuals()
-	createNotification("Settings", "Custom teleport settings reset to defaults.", "Success")
+	createNotification("Settings", "Custom teleport settings reset.", "Success")
 end)
 
 UI.AddInput(TabSettings, "Custom strikes", "Teleports before the strike cooldown", Teleport.DefaultMaxStrikes, function(value)
@@ -8361,48 +6748,74 @@ end, "DisableNotifications")
 
 AddSlider(TabSettings, "Max Zoom Out Distance (Use after landing)", "How far u can zoom out", 1, 2000, 128, 100, UI.SetMaxZoomOut, "MaxZoomOutDistance")
 
-local allThemeNames = {
-	"Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber", "Neon Orchid",
-	"Cyber Lime", "Solar Flare", "Ocean Sync", "Rose Terminal", "Midnight Purple", "Sakura", "Arctic",
-	"Ember", "Toxic", "Phantom", "Cotton Candy", "Void", "Sunset", "Matrix"
-}
-AddDropdown(TabSettings, "Theme", "Change the color theme", allThemeNames, Preferences.Theme or "Matrix", applyTheme, "Theme")
+AddDropdown(TabSettings, "Theme", "Change the color theme", {
+	"Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber",
+	"Neon Orchid", "Cyber Lime", "Solar Flare", "Ocean Sync", "Rose Terminal", "Midnight Purple",
+	"Sakura", "Arctic", "Ember", "Toxic", "Phantom", "Cotton Candy", "Void", "Sunset",
+	"Matrix", "OPTIMISED TERMINAL", "¿?¿?", "☆☆☆☆",
+}, Preferences.Theme or "Matrix", applyTheme, "Theme")
+
+--==================================================================
+-- Startup
+--==================================================================
+Ticker.Add("burst", 0.07, Items.BurstTick)
 
 task.defer(UI.SyncCustomSettingInputVisuals)
-task.delay(0.35, UI.SyncCustomSettingInputVisuals)
+task.delay(0.4, UI.SyncCustomSettingInputVisuals)
+task.defer(syncAllToggleVisuals)
+task.delay(0.4, syncAllToggleVisuals)
+task.defer(function() applyTheme(Preferences.Theme, true) end)
 
 task.defer(function()
-	Anti.SetHideUnderMap(false, true)
+	Anti.HideUnderMapEnabled = false
 	if UI.ToggleRefs.HideUnderMap then UI.ToggleRefs.HideUnderMap.Set(false, false) end
 end)
 
-task.defer(syncAllToggleVisuals)
-task.delay(0.35, syncAllToggleVisuals)
-task.delay(1, syncAllToggleVisuals)
-task.defer(function() applyTheme(Preferences.Theme, true) end)
+if Preferences.TeleportMenuOpen then task.defer(function() UI.OpenTeleportMenu() end) end
 
-if Preferences.TeleportMenuOpen then
-	task.defer(function() UI.OpenTeleportMenu() end)
+--==================================================================
+-- Cleanup + export
+--==================================================================
+function Items.CleanupAutomation()
+	autoPermanentEnabled = false
+	autoHealEnabled = false
+	autoSortEnabled = false
+	Items.AutoPickupEnabled = false
+	Items.AutoCollectEnabled = false
+	Items.EarlyAutoCollectEnabled = false
+	Items.CollectCratesBusy = false
+	Items.FastCollectCratesEnabled = false
+	Items.CrateAuraEnabled = false
+	setMovementPaused(false)
+	clearAutoSortConnections()
+	Items.ClearAutoPickupPart()
+	Items.ClearCrateCollectPart()
+	Items.ClearCrateWatcher()
+	Items.Burst.Until = 0
+	pcall(function() ProximityPromptService.Enabled = true end)
+	if autoHealConnection then
+		autoHealConnection:Disconnect()
+		autoHealConnection = nil
+	end
 end
 
 if sharedEnvironment then
 	sharedEnvironment.SVCLUTCHER_HUBCleanup = function()
 		pcall(function() Items.CleanupAutomation() end)
-		pcall(function() Combat.SetAutoGloveTap(false) end)
+		pcall(function() Combat.SetAutoGloveTap(false, true) end)
 		pcall(function() Combat.SetSlapAura(false, true) end)
 		pcall(function() Combat.SetHitboxExpanded(false) end)
-		pcall(function() Combat.SetAntiSlap(false) end)
+		pcall(function() Combat.SetAntiSlap(false, true) end)
 		pcall(function() UI.SetPlayerStatsESP(false, true) end)
 		pcall(function() UI.SetItemESP(false, true) end)
 		pcall(function() UI.SetAutoRejoin(false, true) end)
 		pcall(function() UI.SetInfiniteJump(false, true) end)
 		pcall(function() Speed.SetEnabled(false, true) end)
-		pcall(function() Anti.SetStaffEnabled(false) end)
+		pcall(function() Anti.SetStaffEnabled(false, true) end)
 		pcall(function() Anti.SetAcidLava(false) end)
-		pcall(function() Anti.SetHideUnderMap(false) end)
-		pcall(function() Teleport.ClearBusTopRidePlatform() end)
+		pcall(function() Anti.SetHideUnderMap(false, true) end)
 		pcall(function() UI.CloseTeleportSideMenu(true) end)
-		pcall(function() clearUnderMapSafetyPlatform() end)
+		pcall(function() clearUnderMapPlatform() end)
 		pcall(function() UI.SetInstantLand(false, true) end)
 		pcall(function() Combat.SetSlapAuraRange(false, true) end)
 		pcall(function() Combat.SetAutoWin(false, true) end)
@@ -8418,10 +6831,20 @@ if sharedEnvironment then
 		pcall(function() UI.SetSpeedBoost(false, true) end)
 		pcall(function() Anti.SetZoneCenterPush(false, true) end)
 		pcall(function() UI.SetHideUsername(false, true) end)
+		pcall(function() Combat.ClearAntiSlapBox() end)
+		pcall(function() Combat.StopGloveTpSlap() end)
+		pcall(function() Combat.StopHitboxLoop() end)
+		pcall(function() ESP.Disable() end)
+		pcall(function() ItemESP.SetEnabled(false) end)
 		pcall(function()
-			if WindUIWindow and type(WindUIWindow.Destroy) == "function" then
-				WindUIWindow:Destroy()
+			if Ticker.Connection then
+				Ticker.Connection:Disconnect()
+				Ticker.Connection = nil
 			end
+			table.clear(Ticker.List)
+		end)
+		pcall(function()
+			if WindUIWindow and type(WindUIWindow.Destroy) == "function" then WindUIWindow:Destroy() end
 		end)
 	end
 
