@@ -48,7 +48,7 @@ local player = Players.LocalPlayer
 local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
 	Tokens = 8, Capacity = 8, RefillRate = 24, MaxDrainPerTick = 2, SamePartGap = 0.09,
-	MaxVelocity = 200, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
+	MaxVelocity = 150, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
 	LastTeleportAt = 0, MinTeleportGap = 0.14, StepsPerStud = 110, MinSteps = 2, MaxSteps = 6,
 	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
