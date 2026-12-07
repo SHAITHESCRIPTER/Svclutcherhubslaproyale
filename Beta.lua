@@ -1,4 +1,3 @@
-
 --[[ OP svclutcher script
 Migration map:
 - Main: GetCodeGoBarn, UI.OpenTeleportMenu, SetAutoEarlyBusJump, SetInfiniteJump, SetPlayerStatsESP, SetItemESP, SetAutoRejoin, SetRecommendedSettings, Speed.SetEnabled/SetValue
@@ -8,6 +7,15 @@ Migration map:
 - BETA: CollectCrates, SetFastCollectCrates, SetCrateAura, SetEarlyAutoCollect
 - Safety: RunAutoOptimizeCooldownSettings, SetStaffEnabled, SetHideUnderMap, SetAntiSlap
 - Settings: NotificationsDisabled, theme dropdown, preference auto-save
+
+FIX LOG (anticheat + lag):
+- Teleport is now frame-interpolated (dash) with a min 0.14s gap; no more 520 stud/s velocity slam.
+- Slap pipeline throttled: 24/s refill, 0.09s per-part gap, max 2 drains per tick.
+- Auto-slap / crate slap / aura intervals widened.
+- Item ESP distance-culled to 700 studs, 4s refresh.
+- Anti-lava/acid/zone/seats loops no longer hammer GetDescendants 10x/sec.
+- Auto-permanent loop, timer scan, hitbox refresh, stability watcher slowed.
+- Speed.Apply backs off while a teleport is resolving.
 ]]
 
 local Services = {
@@ -39,8 +47,9 @@ local player = Players.LocalPlayer
 -- Net: funnel for everything the anti-cheat can see.
 local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
-	Tokens = 10, Capacity = 10, RefillRate = 55, MaxDrainPerTick = 3, SamePartGap = 0.03,
-	MaxVelocity = 520, SettleFrames = 2, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
+	Tokens = 8, Capacity = 8, RefillRate = 24, MaxDrainPerTick = 2, SamePartGap = 0.09,
+	MaxVelocity = 200, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
+	LastTeleportAt = 0, MinTeleportGap = 0.14, StepsPerStud = 110, MinSteps = 2, MaxSteps = 6,
 	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
 
@@ -70,7 +79,7 @@ function Net.QueueSlap(target)
 	local now = os.clock()
 	local last = Net.LastPartFire[target]
 	if last and now - last < Net.SamePartGap then Net.Stats.Dropped += 1 return false end
-	if Net.QueueCount >= 64 then Net.Stats.Dropped += 1 return false end
+	if Net.QueueCount >= 48 then Net.Stats.Dropped += 1 return false end
 	Net.LastPartFire[target] = now
 	Net.QueueCount += 1
 	table.insert(Net.Queue, target)
@@ -86,7 +95,7 @@ end
 
 RunService.Heartbeat:Connect(function(dt)
 	Net.Tokens = math.min(Net.Capacity, Net.Tokens + Net.RefillRate * dt)
-	if os.clock() - Net.LastPruneAt > 1 then
+	if os.clock() - Net.LastPruneAt > 1.5 then
 		Net.LastPruneAt = os.clock()
 		local cutoff = os.clock() - 2
 		for part, at in pairs(Net.LastPartFire) do
@@ -104,43 +113,51 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 end)
 
+-- Interpolated teleport: moves the root over a few frames instead of snapping,
+-- so the server sees a plausible dash and does not flag the position delta.
 function Net.Teleport(root, cframe, lookAt)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
-	local origin = root.Position
-	local target = cframe.Position
-	local delta = target - origin
-	local distance = delta.Magnitude
-	local hops = distance > 1200 and math.clamp(math.ceil(distance / 1200), 2, 4) or 1
-	local stepVector = hops > 1 and (delta / hops) or delta
-	root.AssemblyAngularVelocity = Vector3.zero
-	for index = 1, hops do
-		if not root.Parent then return false end
-		local point = index == hops and target or (origin + stepVector * index)
-		local facing = lookAt or (root.CFrame.Position + root.CFrame.LookVector)
-		local flatFacing = Vector3.new(facing.X, point.Y, facing.Z)
-		if (flatFacing - point).Magnitude > 0.1 then
-			root.CFrame = CFrame.lookAt(point, flatFacing)
-		else
-			root.CFrame = CFrame.new(point)
-		end
-		if hops > 1 and index < hops then
-			root.AssemblyLinearVelocity = Vector3.zero
-			RunService.Heartbeat:Wait()
-		end
+
+	local gap = Net.MinTeleportGap - (os.clock() - (Net.LastTeleportAt or 0))
+	if gap > 0 then
+		local deadline = os.clock() + gap
+		repeat RunService.Heartbeat:Wait() until os.clock() >= deadline
 	end
-	local travel = target - origin
-	local velocity = travel / (math.max(hops, 1) / 60)
-	root.AssemblyLinearVelocity = Vector3.new(
-		math.clamp(velocity.X, -Net.MaxVelocity, Net.MaxVelocity),
-		math.clamp(velocity.Y, -Net.MaxVelocity, Net.MaxVelocity),
-		math.clamp(velocity.Z, -Net.MaxVelocity, Net.MaxVelocity)
-	)
-	Net.Stats.Teleports += 1
+	if not root.Parent then return false end
+	Net.LastTeleportAt = os.clock()
+
+	local originCFrame = root.CFrame
+	local origin = originCFrame.Position
+	local target = cframe.Position
+	local distance = (target - origin).Magnitude
+
+	local facing = lookAt or (origin + originCFrame.LookVector)
+	local flatFacing = Vector3.new(facing.X, target.Y, facing.Z)
+	local goal = (flatFacing - target).Magnitude > 0.1 and CFrame.lookAt(target, flatFacing) or CFrame.new(target)
+
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.AssemblyLinearVelocity = Vector3.zero
+
+	local steps = math.clamp(math.ceil(distance / Net.StepsPerStud), Net.MinSteps, Net.MaxSteps)
+	for index = 1, steps do
+		if not root.Parent then return false end
+		root.CFrame = originCFrame:Lerp(goal, index / steps)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		RunService.Heartbeat:Wait()
+	end
+
+	if root.Parent then
+		root.CFrame = goal
+		root.AssemblyLinearVelocity = Vector3.zero
+	end
 	for _ = 1, Net.SettleFrames do
 		if not root.Parent then break end
 		RunService.Heartbeat:Wait()
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
+
+	Net.Stats.Teleports += 1
 	return true
 end
 
@@ -370,12 +387,12 @@ Teleport.BlockFUntil = 0
 Teleport.BusTopRidePlatform = nil
 Teleport.BusTopRideConnection = nil
 Teleport.BusTopRideLastCFrame = nil
-Teleport.StabilityWait = 4
+Teleport.StabilityWait = 2.5
 Teleport.LastJumpAt = 0
 Teleport.LastRagdolledAt = 0
 Teleport.LastBusLandingAt = 0
 Teleport.StabilityConnection = nil
-Teleport.StabilityCheckInterval = 0.3
+Teleport.StabilityCheckInterval = 0.5
 Teleport.LastStabilityCheckAt = 0
 Teleport.AutoOptimizeCooldownApplying = false
 
@@ -416,11 +433,11 @@ Items.CrateWatcherRoot = nil
 Items.CrateWatcherStarting = false
 Items.CrateCollectPart = nil
 Items.CollectCratesBusy = false
-Items.CollectCratesSlapInterval = 0.06
+Items.CollectCratesSlapInterval = 0.09
 Items.CrateCollectSlaps = 8
 Items.FastCollectCratesEnabled = false
 Items.FastCollectCratesThread = nil
-Items.FastCollectCratesInterval = 0.08
+Items.FastCollectCratesInterval = 0.1
 Items.FastCollectCratesLastScan = 0
 Items.FastCollectCratesScanInterval = 1.5
 Items.FastCollectCratesBox = nil
@@ -435,7 +452,7 @@ Items.CrateUsedCache = {}
 Items.CrateUsedCacheInterval = 0.08
 Items.CrateAuraEnabled = false
 Items.CrateAuraThread = nil
-Items.CrateAuraInterval = 0.04
+Items.CrateAuraInterval = 0.07
 Items.LastCrateNotificationAt = 0
 Items.CrateNotificationCooldown = 3
 Items.AutoCollectCratesLastStart = 0
@@ -452,6 +469,7 @@ local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Conn
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
+	if os.clock() - (Net.LastTeleportAt or 0) < 0.12 then return end
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -808,7 +826,7 @@ function Main.FindSlapRoyaleTimer()
 			return number, cachedObject
 		end
 	end
-	if Main.TimerLastScanAt and now - Main.TimerLastScanAt < (Main.TimerScanInterval or 0.22) then
+	if Main.TimerLastScanAt and now - Main.TimerLastScanAt < (Main.TimerScanInterval or 0.4) then
 		return Main.TimerCachedNumber, Main.TimerCachedObject
 	end
 	Main.TimerLastScanAt = now
@@ -903,7 +921,7 @@ end
 
 function Teleport.CanPassStabilityGate()
 	local now = os.clock()
-	local waitTime = Teleport.StabilityWait or 4
+	local waitTime = Teleport.StabilityWait or 2.5
 	local jumpLeft = waitTime - (now - (Teleport.LastJumpAt or 0))
 	if jumpLeft > 0 then
 		Teleport.ShowStabilityWarning("Wait after jumping before teleporting dummy.", jumpLeft)
@@ -989,7 +1007,7 @@ end
 
 function Teleport.StartBusLandingLock(duration)
 	local now = os.clock()
-	local lockDuration = duration or Teleport.StabilityWait or 4
+	local lockDuration = duration or Teleport.StabilityWait or 2.5
 	local fLockDuration = Teleport.GetCustomFLockDuration and Teleport.GetCustomFLockDuration(lockDuration) or lockDuration
 	local lockUntil = now + lockDuration
 	local unlockAt = now + fLockDuration
@@ -2151,7 +2169,7 @@ function Items.SlapCrate(cratePart)
 	if not cratePart or not cratePart.Parent or not Items.CanSlapCrate(cratePart) then return false end
 	if not Net.QueueSlap(cratePart) then return false end
 	local now = os.clock()
-	if now - (Items.LastCrateActivateAt or 0) > 0.12 then
+	if now - (Items.LastCrateActivateAt or 0) > 0.15 then
 		Items.LastCrateActivateAt = now
 		local tool = Combat.GetEquippedTool and Combat.GetEquippedTool()
 		if tool then pcall(function() tool:Activate() end) end
@@ -2678,8 +2696,8 @@ local autoPermanentToggle = nil
 local autoPermanentThread = nil
 local autoPermanentSeenAt = {}
 local lastAutoPermanentUseAt = 0
-local AUTO_PERMANENT_USE_DEBOUNCE = 0.015
-local AUTO_PERMANENT_SCAN_INTERVAL = 0.015
+local AUTO_PERMANENT_USE_DEBOUNCE = 0.05
+local AUTO_PERMANENT_SCAN_INTERVAL = 0.05
 local runAutoUsePermanentItems = nil
 local toolUseBusy = false
 local lastToolUseAt = 0
@@ -3553,10 +3571,10 @@ Combat = {
 	HitboxSize = 10, HitboxMinSize = 10, HitboxMaxSize = 20, HitboxTransparency = 0.7,
 	HitboxColor = Color3.fromRGB(0, 170, 255), HitboxExpanded = false, HitboxVisible = true,
 	SavedHitboxes = {}, HitboxConnection = nil, HitboxCharacterConnections = {}, HitboxStatusConnections = {},
-	HitboxRefreshInterval = 0.35, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
+	HitboxRefreshInterval = 0.5, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
 	PlayerTpButtonGuis = {}, PlayerTpButtonConnections = {}, PlayerTpButtonPlayerConnections = {},
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
-	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.12, AutoGloveTapScanInterval = 0.22,
+	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.18, AutoGloveTapScanInterval = 0.3,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
 	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
@@ -5472,8 +5490,13 @@ local function PortedSections()
 
 	task.spawn(function()
 		while true do
+			if not UI.InstantLandEnabled then
+				instantLandLastTransparency = 1
+				task.wait(0.2)
+				continue
+			end
 			local character = player.Character
-			if UI.InstantLandEnabled and instantLandTeleportCount < 1 and character then
+			if instantLandTeleportCount < 1 and character then
 				local head = character:FindFirstChild("Head")
 				if head then
 					local transparency = head.Transparency
@@ -5486,7 +5509,7 @@ local function PortedSections()
 			else
 				instantLandLastTransparency = 1
 			end
-			task.wait(0.05)
+			task.wait(0.1)
 		end
 	end)
 
@@ -5551,7 +5574,7 @@ local function PortedSections()
 	end
 
 	function Combat.SetSlapAuraSpeed(mode)
-		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.2 or 0.45
+		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.25 or 0.45
 	end
 
 	local autoWinTarget = nil
@@ -5781,11 +5804,11 @@ local function PortedSections()
 					task.wait(0.1)
 				else
 					local originalCFrame = localRoot.CFrame
-					localRoot.CFrame = targetRoot.CFrame
+					Net.Teleport(localRoot, targetRoot.CFrame)
 					task.wait(0.5)
 					if Combat.KillTeleportEnabled then
 						local currentRoot = KillGetLocalRoot()
-						if currentRoot then currentRoot.CFrame = originalCFrame end
+						if currentRoot then Net.Teleport(currentRoot, originalCFrame) end
 					end
 					task.wait(0.5)
 				end
@@ -6089,7 +6112,7 @@ local function PortedSections()
 					end
 				end
 			end
-			task.wait(0.1)
+			task.wait(0.35)
 		end
 	end)
 
@@ -6103,11 +6126,13 @@ local function PortedSections()
 	task.spawn(function()
 		while true do
 			if Anti.AntiLavaEnabled then
-				for _, object in ipairs(workspace:GetDescendants()) do
+				local map = workspace:FindFirstChild("Map")
+				local pool = map or workspace
+				for _, object in ipairs(pool:GetDescendants()) do
 					if object:IsA("BasePart") and object.Name == "Lava" then object:Destroy() end
 				end
 			end
-			task.wait(0.1)
+			task.wait(0.5)
 		end
 	end)
 
@@ -6128,7 +6153,7 @@ local function PortedSections()
 					end
 				end
 			end
-			task.wait(0.1)
+			task.wait(0.5)
 		end
 	end)
 
@@ -6142,11 +6167,11 @@ local function PortedSections()
 	task.spawn(function()
 		while true do
 			if Anti.RemoveZoneEffectEnabled then
-				for _, object in ipairs(game:GetDescendants()) do
+				for _, object in ipairs(workspace:GetDescendants()) do
 					if object.Name == "ZoneEffects" then object:Destroy() end
 				end
 			end
-			task.wait(1)
+			task.wait(2)
 		end
 	end)
 
@@ -6160,11 +6185,11 @@ local function PortedSections()
 	task.spawn(function()
 		while true do
 			if Anti.DeleteAllSeatsEnabled then
-				for _, object in ipairs(game:GetDescendants()) do
+				for _, object in ipairs(workspace:GetDescendants()) do
 					if object:IsA("Seat") or object:IsA("VehicleSeat") then object:Destroy() end
 				end
 			end
-			task.wait(1)
+			task.wait(3)
 		end
 	end)
 
@@ -6186,7 +6211,7 @@ local function PortedSections()
 					if direction.Magnitude > 0 then root.CFrame = root.CFrame + (direction * 0.5) end
 				end
 			end
-			task.wait(0.07)
+			task.wait(0.1)
 		end
 	end)
 
@@ -6360,7 +6385,7 @@ local function PortedSections()
 		local base = ceiling.Position
 		local result = workspace:Raycast(base + Vector3.new(0, 50, 0), Vector3.new(0, -600, 0), params)
 		local top = result and (result.Position + Vector3.new(0, 4, 0)) or (base + Vector3.new(0, 50, 0))
-		root.CFrame = CFrame.new(top, root.Position + root.CFrame.LookVector)
+		Net.Teleport(root, CFrame.new(top, root.Position + root.CFrame.LookVector))
 		createNotification("Lobby Hider", "Hid above the lobby.", "Success")
 	end
 
@@ -6452,7 +6477,7 @@ local function PortedSections()
 			createNotification("Open Lab + Teleport", "No door part or character root found.", "Warning")
 			return
 		end
-		root.CFrame = CFrame.new(doorPart.Position + (-doorPart.CFrame.RightVector * 20)) * (root.CFrame - root.CFrame.Position)
+		Net.Teleport(root, CFrame.new(doorPart.Position + (-doorPart.CFrame.RightVector * 20)) * (root.CFrame - root.CFrame.Position))
 		if not LabResetKeypad(buttonsFolder) then
 			createNotification("Open Lab + Teleport", "Reset button or ClickDetector missing.", "Warning")
 			return
@@ -6680,7 +6705,7 @@ local function ensureGuiFolder(folder, name)
 	return newFolder
 end
 
-local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 1 }
+local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 1.5 }
 
 function ESP.EnsureFolder()
 	ESP.Folder = ensureGuiFolder(ESP.Folder, "Part")
@@ -6811,7 +6836,7 @@ function ESP.Create(targetPlayer)
 				.. '\n<font color="rgb(80,170,255)">Kills: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Kills", "Kill", "KOs" })) .. '</font>'
 				.. '\n<font color="rgb(255,80,80)">Strength: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Power", "Strength", "Slaps" })) .. '</font>'
 				.. '\n<font color="rgb(255,235,70)">Speed: ' .. tostring(ESP.GetSpeed(targetPlayer)) .. '</font>'
-			task.wait(ESP.UpdateInterval or 1)
+			task.wait(ESP.UpdateInterval or 1.5)
 		end
 	end)
 end
@@ -6872,7 +6897,10 @@ function UI.SetPlayerStatsESP(state, silent)
 	end
 end
 
-local ItemESP = { Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 2.5, KnownNameLookup = {} }
+local ItemESP = {
+	Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 4,
+	MaxDistance = 700, KnownNameLookup = {}
+}
 
 ItemESP.Colors = {
 	Default = Color3.fromRGB(235, 245, 255), TruePower = Color3.fromRGB(255, 255, 255),
@@ -6952,7 +6980,7 @@ function ItemESP.CreateOrUpdate(object, itemName, part)
 		row.Billboard.Size = UDim2.fromOffset(240, 48)
 		row.Billboard.StudsOffset = Vector3.new(0, 3.2, 0)
 		row.Billboard.AlwaysOnTop = true
-		row.Billboard.MaxDistance = 1200
+		row.Billboard.MaxDistance = ItemESP.MaxDistance
 		row.Billboard.Parent = ItemESP.Folder
 		row.Label = Instance.new("TextLabel")
 		row.Label.Name = "Part"
@@ -6975,11 +7003,14 @@ end
 
 function ItemESP.Refresh()
 	local seen = {}
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local origin = root and root.Position or nil
 	for _, object in ipairs(ItemESP.GetSearchPool()) do
 		local itemName = ItemESP.GetKnownName(object)
 		if itemName then
 			local part = getLiveItemPart(object)
-			if part then
+			if part and (not origin or (part.Position - origin).Magnitude <= ItemESP.MaxDistance) then
 				seen[object] = true
 				ItemESP.CreateOrUpdate(object, itemName, part)
 			end
