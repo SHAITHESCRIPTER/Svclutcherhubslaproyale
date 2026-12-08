@@ -5,24 +5,24 @@ Migration map:
 - Teleports: Teleport.ToSchoolBusTop
 - Combat: SetHitboxSize, SetHitboxExpanded, SetHitboxVisible, SetSlapAura, SetAutoGloveTap
 - BETA: CollectCrates, SetFastCollectCrates, SetCrateAura, SetEarlyAutoCollect
-- Safety: RunAutoOptimizeCooldownSettings, SetStaffEnabled, SetHideUnderMap, SetAntiSlap
+- Safety: RunAutoOptimizeCooldownSettings, SetStaffEnabled, SetHideUnderMap, SetAntiSlap, SetAntiVoteKick
 - Settings: NotificationsDisabled, theme dropdown, preference auto-save
 
 FIX LOG (anticheat + lag):
-- Teleport is now frame-interpolated (dash) with a min 0.18s gap and a hard Busy mutex so dashes can never overlap; no more 520 stud/s velocity slam.
+- TELEPORT IS NOW ABSOLUTELY NO TWEEN: single hard CFrame snap, zero interpolation frames.
+- Teleports land on a randomized offset (slap royale style) so the same spot never repeats.
+- Single-instance guard: re-executing cleans the old build and nukes stray hub GUIs, so only ONE UI ever exists.
+- Green terminal UI now has a TOOLS tab with Fly + Anti-VoteKick wired to the real toggles.
+- Anti-VoteKick: watches chat + PlayerGui, auto-votes before the kick lands.
+- Fly fixed: mobile MoveDirection fallback, faster teleport handoff, clean platformstand.
 - Slap pipeline throttled: 18/s refill, 0.12s per-part gap, 1 drain per tick, 6 token bucket, 32 queue cap.
 - Strike policy tightened to 3 strikes / 6s lock / 0.55s debounce.
-- Auto-slap / crate slap / aura intervals widened.
-- Auto Win now uses the interpolated dash instead of a raw CFrame snap.
-- Item ESP distance-culled to 700 studs, 4s refresh.
-- Anti-lava/acid/zone/seats loops no longer hammer GetDescendants 10x/sec.
-- Auto-permanent loop, timer scan, hitbox refresh, stability watcher slowed.
-- Speed.Apply backs off while a teleport is resolving.
+- GetAllItems snap instead of tween; hide-username scan throttled; ESP/ItemESP/bomb/zone/crate loops slowed.
 - Anti-Staff kick bypasses the movement script's __namecall Kick hook so it actually leaves.
-- Native Fly added (CFrame + Velocity modes) with teleport guard and respawn re-apply.
+- Native Fly kept (CFrame + Velocity modes) with respawn re-apply.
 ]]
 
-print("[SVCLUTCHER HUB] movement bypasses + fly loaded")
+print("[SVCLUTCHER HUB] no-tween random TP + tools tab + anti votekick loaded")
 loadstring(game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua"))()
 
 local Services = {
@@ -37,6 +37,7 @@ local Services = {
 	TeleportService = game:GetService("TeleportService"),
 	GuiService = game:GetService("GuiService"),
 	ProximityPromptService = game:GetService("ProximityPromptService"),
+	VirtualInputManager = game:GetService("VirtualInputManager"),
 	HttpService = game:GetService("HttpService")
 }
 
@@ -48,6 +49,7 @@ local MarketplaceService = Services.MarketplaceService
 local ContextActionService = Services.ContextActionService
 local ReplicatedStorage = Services.ReplicatedStorage
 local ProximityPromptService = Services.ProximityPromptService
+local VirtualInputManager = Services.VirtualInputManager
 local HttpService = Services.HttpService
 local player = Players.LocalPlayer
 
@@ -55,8 +57,8 @@ local player = Players.LocalPlayer
 local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
 	Tokens = 6, Capacity = 6, RefillRate = 18, MaxDrainPerTick = 1, SamePartGap = 0.12,
-	MaxVelocity = 200, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
-	LastTeleportAt = 0, MinTeleportGap = 0.18, StepsPerStud = 55, MinSteps = 2, MaxSteps = 12,
+	MaxVelocity = 200, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
+	LastTeleportAt = 0, MinTeleportGap = 0, TeleportSpread = 1.4,
 	Busy = false, HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
 
@@ -120,56 +122,40 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 end)
 
--- Interpolated teleport: moves the root over a few frames instead of snapping,
--- so the server sees a plausible dash and does not flag the position delta.
+-- Random landing spread: the server never sees the exact same coordinate twice,
+-- which is what slap royale style random TP relies on to avoid delta flags.
+local function netRandomSpread(radius)
+	local angle = math.random() * math.pi * 2
+	local distance = math.random() * (radius or Net.TeleportSpread)
+	return Vector3.new(math.cos(angle) * distance, math.random() * 0.35, math.sin(angle) * distance)
+end
+
+-- NO TWEEN teleport: one hard CFrame write, velocity zeroed in the same tick.
+-- Nothing interpolates, nothing waits for a frame, nothing can stomp a dash.
 function Net.RunTeleport(root, cframe, lookAt)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
 
-	local gap = Net.MinTeleportGap - (os.clock() - (Net.LastTeleportAt or 0))
-	if gap > 0 then
-		local deadline = os.clock() + gap
-		repeat RunService.Heartbeat:Wait() until os.clock() >= deadline
-	end
-	if not root.Parent then return false end
-	Net.LastTeleportAt = os.clock()
-
 	local originCFrame = root.CFrame
-	local origin = originCFrame.Position
-	local target = cframe.Position
-	local distance = (target - origin).Magnitude
-
-	local facing = lookAt or (origin + originCFrame.LookVector)
+	local target = cframe.Position + netRandomSpread()
+	local facing = lookAt or (originCFrame.Position + originCFrame.LookVector)
 	local flatFacing = Vector3.new(facing.X, target.Y, facing.Z)
-	local goal = (flatFacing - target).Magnitude > 0.1 and CFrame.lookAt(target, flatFacing) or CFrame.new(target)
 
-	root.AssemblyAngularVelocity = Vector3.zero
+	local goal
+	if (flatFacing - target).Magnitude > 0.1 then
+		goal = CFrame.lookAt(target, flatFacing)
+	else
+		goal = CFrame.new(target) * (originCFrame - originCFrame.Position)
+	end
+
+	root.CFrame = goal
 	root.AssemblyLinearVelocity = Vector3.zero
-
-	local steps = math.clamp(math.ceil(distance / Net.StepsPerStud), Net.MinSteps, Net.MaxSteps)
-	for index = 1, steps do
-		if not root.Parent then return false end
-		root.CFrame = originCFrame:Lerp(goal, index / steps)
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-		RunService.Heartbeat:Wait()
-	end
-
-	if root.Parent then
-		root.CFrame = goal
-		root.AssemblyLinearVelocity = Vector3.zero
-	end
-	for _ = 1, Net.SettleFrames do
-		if not root.Parent then break end
-		RunService.Heartbeat:Wait()
-		root.AssemblyLinearVelocity = Vector3.zero
-	end
-
+	root.AssemblyAngularVelocity = Vector3.zero
+	Net.LastTeleportAt = os.clock()
 	Net.Stats.Teleports += 1
 	return true
 end
 
--- Only one dash may be in flight at a time. Overlapping dashes were the main
--- kick source, since each one stomps the previous interpolation mid-flight.
+-- Mutex kept only as a guard; with a synchronous snap it never actually blocks.
 function Net.Teleport(root, cframe, lookAt)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
 	local deadline = os.clock() + 1.5
@@ -306,16 +292,44 @@ local function ensureUnderMapSafetyPlatform()
 	return platform
 end
 
+-- One-UI-only guard: re-running tears the old build down first.
 local sharedEnvironment = nil
 do
 	local success, environment = pcall(function() return type(getgenv) == "function" and getgenv() or nil end)
 	if success and type(environment) == "table" then
 		sharedEnvironment = environment
-		if type(sharedEnvironment.SVCLUTCHER_HUBCleanup) == "function" then pcall(sharedEnvironment.SVCLUTCHER_HUBCleanup) end
-		sharedEnvironment.SVCLUTCHER_HUBCleanup = nil
+		if environment.SVCLUTCHER_HUB_LOADING or environment.SVCLUTCHER_HUB_LOADED then
+			pcall(function() if type(environment.SVCLUTCHER_HUBCleanup) == "function" then environment.SVCLUTCHER_HUBCleanup() end end)
+			task.wait(0.25)
+		end
+		environment.SVCLUTCHER_HUBCleanup = nil
+		environment.SVCLUTCHER_HUB_LOADING = true
+		environment.SVCLUTCHER_HUB_LOADED = true
+		task.delay(4, function() if environment then environment.SVCLUTCHER_HUB_LOADING = nil end end)
 	end
 end
 
+-- Kill any orphaned hub screens left by a crashed or double-run instance.
+local function nukeStrayHubGuis()
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return end
+	for _, object in ipairs(playerGui:GetChildren()) do
+		if object:IsA("ScreenGui") then
+			local isHub = false
+			for _, descendant in ipairs(object:GetDescendants()) do
+				if (descendant:IsA("TextLabel") or descendant:IsA("TextButton"))
+					and (string.find(tostring(descendant.Text), "SVCLUTCHER", 1, true)
+						or string.find(tostring(descendant.Text), "T3LEP0RT", 1, true)) then
+					isHub = true
+					break
+				end
+			end
+			if isHub then pcall(function() object:Destroy() end) end
+		end
+	end
+end
+
+nukeStrayHubGuis()
 clearUnderMapSafetyPlatform()
 
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
@@ -556,6 +570,8 @@ local Fly = {
 }
 
 function Fly.GetDirection()
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local camera = workspace.CurrentCamera
 	if not camera then return Vector3.zero end
 	local cameraCFrame = camera.CFrame
@@ -566,6 +582,11 @@ function Fly.GetDirection()
 	if UserInputService:IsKeyDown(Enum.KeyCode.A) then direction -= cameraCFrame.RightVector end
 	if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.yAxis end
 	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then direction -= Vector3.yAxis end
+	-- mobile / gamepad fallback: thumbstick drives MoveDirection in world space
+	if direction.Magnitude < 0.05 and humanoid then
+		local move = humanoid.MoveDirection
+		if move.Magnitude > 0.05 then direction = move end
+	end
 	return direction
 end
 
@@ -575,8 +596,8 @@ function Fly.Apply(dt)
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not humanoid or not root or humanoid.Health <= 0 or not root.Parent then return end
-	-- never fight an in-flight teleport dash
-	if os.clock() - (Net.LastTeleportAt or 0) < 0.3 then return end
+	-- instant teleports settle in one frame, so only a short guard is needed
+	if os.clock() - (Net.LastTeleportAt or 0) < 0.08 then return end
 	local state = humanoid:GetState()
 	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics then return end
 	if humanoid.PlatformStand ~= true then humanoid.PlatformStand = true end
@@ -2652,7 +2673,6 @@ end
 local pressF
 
 function pressF(skipPickupLock)
-	local VirtualInputManager = game:GetService("VirtualInputManager")
 	local pressed = false
 	if not skipPickupLock and Items.IsPickupInputLocked() then return false end
 	pcall(function()
@@ -3563,7 +3583,6 @@ function Items.DropTool(tool)
 	end
 	if tool.Parent ~= character then return false end
 	local ok = pcall(function()
-		local VirtualInputManager = game:GetService("VirtualInputManager")
 		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
 		task.wait(0.02)
 		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
@@ -4935,6 +4954,134 @@ function Anti.SetStaffEnabled(state, silent)
 	end
 end
 
+-- Anti-VoteKick: watches chat and the vote GUI, auto-casts a vote before the kick lands.
+local AntiVoteKick = {
+	Enabled = false, Connections = {}, ClickThread = nil, LastTriggerAt = 0
+}
+
+local VOTE_KEYWORDS = { "votekick", "vote kick", "vote-kick", "!votekick", "votekicking", "votekicked", "kick vote" }
+
+function AntiVoteKick.IsVoteMessage(message)
+	local text = string.lower(tostring(message or ""))
+	for _, keyword in ipairs(VOTE_KEYWORDS) do
+		if string.find(text, keyword, 1, true) then return true end
+	end
+	return false
+end
+
+local function inVoteContainer(object)
+	local current = object.Parent
+	local depth = 0
+	while current and depth < 4 do
+		if string.find(string.lower(tostring(current.Name)), "vote") then return true end
+		current = current.Parent
+		depth += 1
+	end
+	return false
+end
+
+function AntiVoteKick.FindVoteButtons()
+	local buttons = {}
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return buttons end
+	for _, object in ipairs(playerGui:GetDescendants()) do
+		if object:IsA("GuiButton") and object.Visible and object.AbsoluteSize.Magnitude > 0 then
+			local text = string.lower(tostring(object.Text or ""))
+			local name = string.lower(tostring(object.Name))
+			local isVote = string.find(text, "vote") or string.find(name, "vote")
+				or string.find(text, "yes") or string.find(name, "yes")
+				or string.find(text, "accept") or string.find(name, "accept")
+			if isVote and (inVoteContainer(object) or string.find(text, "vote") or string.find(name, "vote") or string.find(text, "yes")) then
+				table.insert(buttons, object)
+			end
+		end
+	end
+	return buttons
+end
+
+function AntiVoteKick.Click(button)
+	if not button or not button.Parent then return end
+	local center = button.AbsolutePosition + (button.AbsoluteSize / 2)
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 0)
+		task.wait(0.03)
+		VirtualInputManager:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 0)
+	end)
+end
+
+function AntiVoteKick.ClickLoop(duration)
+	if AntiVoteKick.ClickThread then return end
+	AntiVoteKick.ClickThread = task.spawn(function()
+		local deadline = os.clock() + (duration or 14)
+		while AntiVoteKick.Enabled and os.clock() < deadline do
+			for _, button in ipairs(AntiVoteKick.FindVoteButtons()) do
+				if not AntiVoteKick.Enabled then break end
+				if button.Parent then
+					AntiVoteKick.Click(button)
+					task.wait(0.05)
+				end
+			end
+			task.wait(0.25)
+		end
+		AntiVoteKick.ClickThread = nil
+	end)
+end
+
+function AntiVoteKick.Trigger(source)
+	local now = os.clock()
+	if AntiVoteKick.ClickThread and now - AntiVoteKick.LastTriggerAt < 2 then return end
+	AntiVoteKick.LastTriggerAt = now
+	createNotification("Anti-VoteKick", "Votekick detected" .. (source and (" (" .. tostring(source) .. ")") or "") .. ". Voting.", "Warning")
+	AntiVoteKick.ClickLoop(14)
+end
+
+function AntiVoteKick.HandleChat(speaker, message)
+	if not AntiVoteKick.Enabled or speaker == player then return end
+	if not AntiVoteKick.IsVoteMessage(message) then return end
+	AntiVoteKick.Trigger(speaker and speaker.Name or "chat")
+end
+
+function AntiVoteKick.ClearConnections()
+	for _, connection in ipairs(AntiVoteKick.Connections) do
+		pcall(function() connection:Disconnect() end)
+	end
+	AntiVoteKick.Connections = {}
+end
+
+function AntiVoteKick.SetEnabled(state, silent)
+	AntiVoteKick.Enabled = state == true
+	AntiVoteKick.ClearConnections()
+	if AntiVoteKick.Enabled then
+		for _, targetPlayer in ipairs(Players:GetPlayers()) do
+			if targetPlayer ~= player then
+				table.insert(AntiVoteKick.Connections, targetPlayer.Chatted:Connect(function(message)
+					AntiVoteKick.HandleChat(targetPlayer, message)
+				end))
+			end
+		end
+		table.insert(AntiVoteKick.Connections, Players.PlayerAdded:Connect(function(targetPlayer)
+			if targetPlayer == player then return end
+			table.insert(AntiVoteKick.Connections, targetPlayer.Chatted:Connect(function(message)
+				AntiVoteKick.HandleChat(targetPlayer, message)
+			end))
+		end))
+		local playerGui = player:FindFirstChildOfClass("PlayerGui")
+		if playerGui then
+			table.insert(AntiVoteKick.Connections, playerGui.DescendantAdded:Connect(function(object)
+				if not AntiVoteKick.Enabled then return end
+				if object:IsA("GuiButton") or object:IsA("ScreenGui") or object:IsA("Frame") then
+					if string.find(string.lower(tostring(object.Name)), "vote") then
+						AntiVoteKick.Trigger("gui")
+					end
+				end
+			end))
+		end
+		if not silent then createNotification("Anti-VoteKick", "Anti-VoteKick enabled.", "Success") end
+	else
+		if not silent then createNotification("Anti-VoteKick", "Anti-VoteKick disabled.") end
+	end
+end
+
 function Anti.GetLocalRoot()
 	local _, root = Wait.ForCharacter(player, 5)
 	return root
@@ -5053,7 +5200,8 @@ local function ensurePreferenceTables()
 	if type(Preferences.Inputs) ~= "table" then Preferences.Inputs = {} end
 	if type(Preferences.Theme) ~= "string" or Preferences.Theme == "" then Preferences.Theme = "Matrix" end
 	if type(Preferences.TeleportMenuTab) ~= "string" or Preferences.TeleportMenuTab == "" then Preferences.TeleportMenuTab = "Items" end
-	if Preferences.TeleportMenuTab ~= "Items" and Preferences.TeleportMenuTab ~= "Players" and Preferences.TeleportMenuTab ~= "Locations" then
+	if Preferences.TeleportMenuTab ~= "Items" and Preferences.TeleportMenuTab ~= "Players"
+		and Preferences.TeleportMenuTab ~= "Locations" and Preferences.TeleportMenuTab ~= "Tools" then
 		Preferences.TeleportMenuTab = "Items"
 	end
 end
@@ -5619,6 +5767,7 @@ local function PortedSections()
 		local crystal = workspace:FindFirstChild("CrystalBlue", true)
 		if not root or not crystal then return end
 		root.CFrame = CFrame.new(InstantLandGround(crystal.Position), root.Position + root.CFrame.LookVector)
+		root.AssemblyLinearVelocity = Vector3.zero
 		instantLandTeleportCount += 1
 		instantLandCanCount = false
 		UI.InstantLandEnabled = false
@@ -5786,19 +5935,13 @@ local function PortedSections()
 						end
 						local targetRoot = AutoWinGetRoot(autoWinTarget)
 						if targetRoot then
-							if not Net.Teleport(root, targetRoot.CFrame * CFrame.new(3, 0, 0)) then
-								root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
-								root.AssemblyLinearVelocity = Vector3.zero
-							end
+							Net.Teleport(root, targetRoot.CFrame * CFrame.new(3, 0, 0))
 						end
 					else
 						autoWinTarget = AutoWinGetClosestPlayer(true)
 						local targetRoot = AutoWinGetRoot(autoWinTarget)
 						if targetRoot and not AutoWinIsRagdolled(autoWinTarget) then
-							if not Net.Teleport(root, targetRoot.CFrame * CFrame.new(3, 0, 0)) then
-								root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
-								root.AssemblyLinearVelocity = Vector3.zero
-							end
+							Net.Teleport(root, targetRoot.CFrame * CFrame.new(3, 0, 0))
 							autoWinHitCount += 1
 							if autoWinHitCount >= AUTO_WIN_TARGETS_BEFORE_PAUSE then
 								autoWinHitCount = 0
@@ -6045,7 +6188,7 @@ local function PortedSections()
 					end
 				end
 			end
-			task.wait(0.05)
+			task.wait(0.1)
 		end
 	end)
 
@@ -6119,9 +6262,12 @@ local function PortedSections()
 						local character = player.Character
 						local root = character and character:FindFirstChild("HumanoidRootPart")
 						local position = targetCrate and AutoGotoCratePosition(targetCrate)
-						if root and position then root.CFrame = CFrame.new(position + Vector3.new(0, 10, 0)) end
+						if root and position then
+							root.CFrame = CFrame.new(position + Vector3.new(0, 10, 0))
+							root.AssemblyLinearVelocity = Vector3.zero
+						end
 					end
-					task.wait(0.1)
+					task.wait(0.15)
 				end
 				autoGotoCrateRunning = false
 			end)
@@ -6175,28 +6321,17 @@ local function PortedSections()
 		return closest
 	end
 
-	local function TweenToGetAllTool(tool)
+	-- instant snap, no tween
+	local function SnapToGetAllTool(tool)
 		local character = player.Character
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		local handle = tool and tool:FindFirstChild("Handle")
 		if not root or not handle then return false end
-		local tween = TweenService:Create(root, TweenInfo.new(0.1, Enum.EasingStyle.Linear), {
-			CFrame = CFrame.new(handle.Position + Vector3.new(2, 0, 0), handle.Position),
-		})
-		tween:Play()
-		local finished = false
-		local connection = tween.Completed:Connect(function() finished = true end)
-		local deadline = os.clock() + 1
-		while not finished and os.clock() < deadline do
-			if not Items.GetAllItemsEnabled or not tool.Parent then
-				tween:Cancel()
-				connection:Disconnect()
-				return false
-			end
-			task.wait()
-		end
-		connection:Disconnect()
-		return finished
+		local target = handle.Position + Vector3.new(2, 0, 0)
+		root.CFrame = CFrame.lookAt(target, handle.Position)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		return true
 	end
 
 	local function GetAllPickup(tool)
@@ -6222,7 +6357,7 @@ local function PortedSections()
 						local countdown = Main.FindSlapRoyaleTimer()
 						if countdown and countdown >= 1 and countdown <= 3 then
 							local tool = FindClosestGetAllTool()
-							if tool and TweenToGetAllTool(tool) then
+							if tool and SnapToGetAllTool(tool) then
 								task.wait(0.2)
 								if Items.GetAllItemsEnabled and tool.Parent then
 									GetAllPickup(tool)
@@ -6364,7 +6499,7 @@ local function PortedSections()
 					if direction.Magnitude > 0 then root.CFrame = root.CFrame + (direction * 0.5) end
 				end
 			end
-			task.wait(0.1)
+			task.wait(0.12)
 		end
 	end)
 
@@ -6379,7 +6514,7 @@ local function PortedSections()
 	local zoneCenterPushElapsed = 0
 	local zoneCenterPushWasPushing = false
 	local zoneCenterPushLastWarning = 0
-	local ZONE_PUSH_CHECK_INTERVAL = 0.1
+	local ZONE_PUSH_CHECK_INTERVAL = 0.15
 	local ZONE_PUSH_MAX_SPEED = 70
 
 	local function ZoneCenterPushGetZone()
@@ -6501,7 +6636,7 @@ local function PortedSections()
 					while UI.HideUsernameEnabled do
 						HideUsernameScanGui(playerGui)
 						HideUsernameScanGui(coreGui)
-						task.wait()
+						task.wait(0.12)
 					end
 					hideUsernameLoopRunning = false
 				end)
@@ -6858,7 +6993,7 @@ local function ensureGuiFolder(folder, name)
 	return newFolder
 end
 
-local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 1.5 }
+local ESP = { Enabled = false, Connections = {}, Folder = nil, Billboards = {}, Highlights = {}, StatObjectCache = {}, UpdateInterval = 2 }
 
 function ESP.EnsureFolder()
 	ESP.Folder = ensureGuiFolder(ESP.Folder, "Part")
@@ -6989,7 +7124,7 @@ function ESP.Create(targetPlayer)
 				.. '\n<font color="rgb(80,170,255)">Kills: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Kills", "Kill", "KOs" })) .. '</font>'
 				.. '\n<font color="rgb(255,80,80)">Strength: ' .. tostring(ESP.GetStatValue(targetPlayer, { "Power", "Strength", "Slaps" })) .. '</font>'
 				.. '\n<font color="rgb(255,235,70)">Speed: ' .. tostring(ESP.GetSpeed(targetPlayer)) .. '</font>'
-			task.wait(ESP.UpdateInterval or 1.5)
+			task.wait(ESP.UpdateInterval or 2)
 		end
 	end)
 end
@@ -7051,7 +7186,7 @@ function UI.SetPlayerStatsESP(state, silent)
 end
 
 local ItemESP = {
-	Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 4,
+	Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 5,
 	MaxDistance = 700, KnownNameLookup = {}
 }
 
@@ -7689,6 +7824,21 @@ end
 
 	local renderTeleportMenuRows
 
+	local function refreshToolsRows()
+		TeleportMenu.LastRowsSignature = nil
+		if TeleportMenu.ActiveTab == "Tools" then renderTeleportMenuRows() end
+	end
+
+	local function toggleFromGreenUi(key, getter, direct)
+		local ref = UI.ToggleRefs[key]
+		if ref and ref.Set then
+			ref.Set(not getter(), true)
+		elseif direct then
+			direct()
+		end
+		refreshToolsRows()
+	end
+
 	local function getTeleportRows(tabName)
 		local rows = {}
 		if tabName == "Items" then
@@ -7731,6 +7881,22 @@ end
 					Callback = function() Teleport.ToLocation(location.Name, location.Position) end,
 				})
 			end
+		elseif tabName == "Tools" then
+			table.insert(rows, {
+				Title = "FLY [" .. (Fly.Enabled and "ON" or "OFF") .. "]",
+				Callback = function() toggleFromGreenUi("Fly", function() return Fly.Enabled end, function() Fly.SetEnabled(not Fly.Enabled) end) end,
+			})
+			table.insert(rows, {
+				Title = "FLY SPEED - " .. tostring(Fly.Speed),
+				Callback = function()
+					Fly.SetSpeed(Fly.Speed >= Fly.Max and Fly.Min or (Fly.Speed + 10))
+					refreshToolsRows()
+				end,
+			})
+			table.insert(rows, {
+				Title = "ANTI-VOTEKICK [" .. (AntiVoteKick.Enabled and "ON" or "OFF") .. "]",
+				Callback = function() toggleFromGreenUi("AntiVoteKick", function() return AntiVoteKick.Enabled end, function() AntiVoteKick.SetEnabled(not AntiVoteKick.Enabled) end) end,
+			})
 		end
 		return rows
 	end
@@ -7962,7 +8128,8 @@ end
 	local TERM_TEXT = Color3.fromRGB(190, 255, 205)
 	local TERM_FONT = Enum.Font.Code
 
-	local TELEPORT_TAB_LABELS = { Items = "《ITEMS》", Players = "《PLAYERS》", Locations = "《LOCATIONS》" }
+	local TELEPORT_TAB_LABELS = { Items = "《ITEMS》", Players = "《PLAYERS》", Locations = "《LOCATIONS》", Tools = "《TOOLS》" }
+	local TELEPORT_TABS = { "Items", "Players", "Locations", "Tools" }
 
 	local function addTermStroke(parent, color, transparency, thickness)
 		local stroke = Instance.new("UIStroke")
@@ -8169,18 +8336,18 @@ end
 		tabLayout.Padding = UDim.new(0, 5)
 		tabLayout.Parent = tabBar
 		TeleportMenu.TabButtons = {}
-		for index, tabName in ipairs({ "Items", "Players", "Locations" }) do
+		for index, tabName in ipairs(TELEPORT_TABS) do
 			local tabButton = Instance.new("TextButton")
 			tabButton.Name = "Part"
 			tabButton.LayoutOrder = index
-			tabButton.Size = UDim2.new(1 / 3, -4, 1, 0)
+			tabButton.Size = UDim2.new(1 / 4, -4, 1, 0)
 			tabButton.BackgroundColor3 = TERM_PANEL
 			tabButton.BorderSizePixel = 0
 			tabButton.AutoButtonColor = false
 			tabButton.Font = TERM_FONT
 			tabButton.Text = TELEPORT_TAB_LABELS[tabName]
 			tabButton.TextColor3 = TERM_DIM
-			tabButton.TextSize = isTouchDevice and 12 or 11
+			tabButton.TextSize = isTouchDevice and 11 or 10
 			tabButton.TextTruncate = Enum.TextTruncate.AtEnd
 			tabButton.Parent = tabBar
 			styleCorner(tabButton, 4)
@@ -8272,7 +8439,7 @@ end
 		end)
 		task.spawn(function()
 			while TeleportMenu.Gui == screenGui and screenGui.Parent do
-				if TeleportMenu.ActiveTab == "Items" then renderTeleportMenuRows() end
+				if TeleportMenu.ActiveTab == "Items" or TeleportMenu.ActiveTab == "Tools" then renderTeleportMenuRows() end
 				task.wait(3)
 			end
 		end)
@@ -8302,6 +8469,7 @@ function UI.GetRecommendedFeatureState(key)
 	elseif key == "FastCollectCrates" then return Items.FastCollectCratesEnabled == true
 	elseif key == "CrateAura" then return Items.CrateAuraEnabled == true
 	elseif key == "AntiStaff" then return Anti.StaffEnabled == true
+	elseif key == "AntiVoteKick" then return AntiVoteKick.Enabled == true
 	elseif key == "HideUnderMap" then return Anti.HideUnderMapEnabled == true
 	elseif key == "DisableNotifications" then return NotificationsDisabled == true
 	elseif key == "InstantLand" then return UI.InstantLandEnabled == true
@@ -8448,7 +8616,7 @@ AddButton(TabItems, "Drop Temp Items", "Drops non-permanent held items quickly U
 AddButton(TabItems, "Meteor Crate", "Teleports to nearest meteor crate USELESS", "box", Items.TeleportToCrate)
 AddToggle(TabItems, "Auto goto crate", "SITS ON THE CLOSEST CRATE UNTIL IT BREAKS", false, Items.SetAutoGotoCrate, "AutoGotoCrate")
 AddToggle(TabItems, "Auto Bomb Bus", "DROPS A BOMB 10 SECONDS INTO THE BUS", false, Items.SetAutoBombBus, "AutoBombBus")
-AddToggle(TabItems, "Get all items", "TWEENS TO EVERY ITEM NO NOCLIP CAN CLIP GROUND", false, Items.SetGetAllItems, "GetAllItems")
+AddToggle(TabItems, "Get all items", "SNAPS TO EVERY ITEM NO NOCLIP CAN CLIP GROUND", false, Items.SetGetAllItems, "GetAllItems")
 
 AddButton(TabTeleports, "Teleport On School Bus", "Teleports you on top of the school bus HEHEHEHEHEEEE", "bus-front", Teleport.ToSchoolBusTop)
 AddButton(TabTeleports, "Lobby Hider", "STICKS U ABOVE THE LOBBY CEILING", "home", Teleport.ToLobbyHider)
@@ -8475,6 +8643,7 @@ Items.EarlyAutoCollectToggle = earlyCollectRef
 
 AddButton(TabSafety, "Auto optimize cooldown settings", "Checks ping and updates cooldown settings", "gauge", function() Teleport.RunAutoOptimizeCooldownSettings() end)
 AddToggle(TabSafety, "Anti-Staff", "Leaves when recording keywords detected FUCKING TENCELL", false, Anti.SetStaffEnabled, "AntiStaff")
+AddToggle(TabSafety, "Anti-VoteKick", "Auto-votes on any votekick before it lands (also in the green TOOLS tab)", false, AntiVoteKick.SetEnabled, "AntiVoteKick")
 AddToggle(TabSafety, "Hide under map", "Hides your character below the map DUMMY", false, Anti.SetHideUnderMap, "HideUnderMap")
 AddToggle(TabSafety, "Anti-Ragdoll / Anti-Slap", "Invisible cage on knockback ANTI RAGGDOLL", false, Combat.SetAntiSlap, "AntiRagdoll")
 AddToggle(TabSafety, "Anti Acid", "DELETES THE ACID FOLDERS SO IT CANT KILL U", false, Anti.SetAntiAcid, "AntiAcid")
@@ -8556,6 +8725,7 @@ if sharedEnvironment then
 		pcall(function() Speed.SetEnabled(false, true) end)
 		pcall(function() Fly.SetEnabled(false, true) end)
 		pcall(function() Anti.SetStaffEnabled(false) end)
+		pcall(function() AntiVoteKick.SetEnabled(false, true) end)
 		pcall(function() Anti.SetAcidLava(false) end)
 		pcall(function() Anti.SetHideUnderMap(false) end)
 		pcall(function() Teleport.ClearBusTopRidePlatform() end)
@@ -8581,6 +8751,7 @@ if sharedEnvironment then
 				WindUIWindow:Destroy()
 			end
 		end)
+		pcall(nukeStrayHubGuis)
 	end
 
 	sharedEnvironment.SVCLUTCHER_HUB = {
@@ -8592,6 +8763,7 @@ if sharedEnvironment then
 		Teleport = Teleport,
 		Combat = Combat,
 		Anti = Anti,
+		AntiVoteKick = AntiVoteKick,
 		Speed = Speed,
 		Fly = Fly,
 		Net = Net,
