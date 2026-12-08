@@ -9,14 +9,21 @@ Migration map:
 - Settings: NotificationsDisabled, theme dropdown, preference auto-save
 
 FIX LOG (anticheat + lag):
-- Teleport is now frame-interpolated (dash) with a min 0.14s gap; no more 520 stud/s velocity slam.
-- Slap pipeline throttled: 24/s refill, 0.09s per-part gap, max 2 drains per tick.
+- Teleport is now frame-interpolated (dash) with a min 0.18s gap and a hard Busy mutex so dashes can never overlap; no more 520 stud/s velocity slam.
+- Slap pipeline throttled: 18/s refill, 0.12s per-part gap, 1 drain per tick, 6 token bucket, 32 queue cap.
+- Strike policy tightened to 3 strikes / 6s lock / 0.55s debounce.
 - Auto-slap / crate slap / aura intervals widened.
+- Auto Win now uses the interpolated dash instead of a raw CFrame snap.
 - Item ESP distance-culled to 700 studs, 4s refresh.
 - Anti-lava/acid/zone/seats loops no longer hammer GetDescendants 10x/sec.
 - Auto-permanent loop, timer scan, hitbox refresh, stability watcher slowed.
 - Speed.Apply backs off while a teleport is resolving.
+- Anti-Staff kick bypasses the movement script's __namecall Kick hook so it actually leaves.
+- Native Fly added (CFrame + Velocity modes) with teleport guard and respawn re-apply.
 ]]
+
+print("[SVCLUTCHER HUB] movement bypasses + fly loaded")
+loadstring(game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua"))()
 
 local Services = {
 	Players = game:GetService("Players"),
@@ -47,10 +54,10 @@ local player = Players.LocalPlayer
 -- Net: funnel for everything the anti-cheat can see.
 local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
-	Tokens = 8, Capacity = 8, RefillRate = 24, MaxDrainPerTick = 2, SamePartGap = 0.09,
+	Tokens = 6, Capacity = 6, RefillRate = 18, MaxDrainPerTick = 1, SamePartGap = 0.12,
 	MaxVelocity = 200, SettleFrames = 1, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
-	LastTeleportAt = 0, MinTeleportGap = 0.14, StepsPerStud = 110, MinSteps = 2, MaxSteps = 6,
-	HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
+	LastTeleportAt = 0, MinTeleportGap = 0.18, StepsPerStud = 55, MinSteps = 2, MaxSteps = 12,
+	Busy = false, HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
 
 function Net.GetSlapRemote()
@@ -79,7 +86,7 @@ function Net.QueueSlap(target)
 	local now = os.clock()
 	local last = Net.LastPartFire[target]
 	if last and now - last < Net.SamePartGap then Net.Stats.Dropped += 1 return false end
-	if Net.QueueCount >= 48 then Net.Stats.Dropped += 1 return false end
+	if Net.QueueCount >= 32 then Net.Stats.Dropped += 1 return false end
 	Net.LastPartFire[target] = now
 	Net.QueueCount += 1
 	table.insert(Net.Queue, target)
@@ -115,7 +122,7 @@ end)
 
 -- Interpolated teleport: moves the root over a few frames instead of snapping,
 -- so the server sees a plausible dash and does not flag the position delta.
-function Net.Teleport(root, cframe, lookAt)
+function Net.RunTeleport(root, cframe, lookAt)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
 
 	local gap = Net.MinTeleportGap - (os.clock() - (Net.LastTeleportAt or 0))
@@ -161,12 +168,29 @@ function Net.Teleport(root, cframe, lookAt)
 	return true
 end
 
+-- Only one dash may be in flight at a time. Overlapping dashes were the main
+-- kick source, since each one stomps the previous interpolation mid-flight.
+function Net.Teleport(root, cframe, lookAt)
+	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
+	local deadline = os.clock() + 1.5
+	while Net.Busy and os.clock() < deadline do
+		if not root.Parent then return false end
+		RunService.Heartbeat:Wait()
+	end
+	if not root.Parent then return false end
+	Net.Busy = true
+	local ok, result = pcall(Net.RunTeleport, root, cframe, lookAt)
+	Net.Busy = false
+	return ok and result == true
+end
+
 Net.CaptureHumanoid(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
 
 player.CharacterAdded:Connect(function(character)
 	Net.LastSpawnAt = os.clock()
 	Net.Queue = {}
 	Net.QueueCount = 0
+	Net.Busy = false
 	table.clear(Net.LastPartFire)
 	local humanoid = character:WaitForChild("Humanoid", 5)
 	if humanoid then
@@ -372,9 +396,9 @@ Main.CodeSearchOrigin = Vector3.new(464, 29, 323)
 Main.CodeSearchRadius = 180
 Main.KeypadSearchRadius = 170
 
-Teleport.DefaultMaxStrikes = 4
-Teleport.DefaultCooldown = 5.0
-Teleport.DefaultDebounce = 0.5
+Teleport.DefaultMaxStrikes = 3
+Teleport.DefaultCooldown = 6.0
+Teleport.DefaultDebounce = 0.55
 Teleport.DefaultPostFLock = 0.2
 Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
 Teleport.Cooldown = Teleport.DefaultCooldown
@@ -433,11 +457,11 @@ Items.CrateWatcherRoot = nil
 Items.CrateWatcherStarting = false
 Items.CrateCollectPart = nil
 Items.CollectCratesBusy = false
-Items.CollectCratesSlapInterval = 0.09
+Items.CollectCratesSlapInterval = 0.11
 Items.CrateCollectSlaps = 8
 Items.FastCollectCratesEnabled = false
 Items.FastCollectCratesThread = nil
-Items.FastCollectCratesInterval = 0.1
+Items.FastCollectCratesInterval = 0.13
 Items.FastCollectCratesLastScan = 0
 Items.FastCollectCratesScanInterval = 1.5
 Items.FastCollectCratesBox = nil
@@ -452,7 +476,7 @@ Items.CrateUsedCache = {}
 Items.CrateUsedCacheInterval = 0.08
 Items.CrateAuraEnabled = false
 Items.CrateAuraThread = nil
-Items.CrateAuraInterval = 0.07
+Items.CrateAuraInterval = 0.1
 Items.LastCrateNotificationAt = 0
 Items.CrateNotificationCooldown = 3
 Items.AutoCollectCratesLastStart = 0
@@ -522,6 +546,116 @@ function Speed.SetValue(value, silent)
 		createNotification("Walk Speed", "Speed set to " .. tostring(math.floor(Speed.Value + 0.5)) .. ".")
 	end
 end
+
+-- Fly: frame-based flight. CFrame mode nudges the root per frame with velocity
+-- zeroed so the humanoid physics never fights it; Velocity mode hands the work
+-- to the engine so the server sees ordinary physics motion.
+local Fly = {
+	Enabled = false, Speed = 45, Min = 15, Max = 120, Step = 5,
+	Mode = "CFrame", Connection = nil
+}
+
+function Fly.GetDirection()
+	local camera = workspace.CurrentCamera
+	if not camera then return Vector3.zero end
+	local cameraCFrame = camera.CFrame
+	local direction = Vector3.zero
+	if UserInputService:IsKeyDown(Enum.KeyCode.W) then direction += cameraCFrame.LookVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.S) then direction -= cameraCFrame.LookVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) then direction += cameraCFrame.RightVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) then direction -= cameraCFrame.RightVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.yAxis end
+	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then direction -= Vector3.yAxis end
+	return direction
+end
+
+function Fly.Apply(dt)
+	if not Fly.Enabled then return end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or humanoid.Health <= 0 or not root.Parent then return end
+	-- never fight an in-flight teleport dash
+	if os.clock() - (Net.LastTeleportAt or 0) < 0.3 then return end
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics then return end
+	if humanoid.PlatformStand ~= true then humanoid.PlatformStand = true end
+	local direction = Fly.GetDirection()
+	if Fly.Mode == "Velocity" then
+		if direction.Magnitude > 0.05 then
+			root.AssemblyLinearVelocity = direction.Unit * Fly.Speed
+		else
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
+		root.AssemblyAngularVelocity = Vector3.zero
+	else
+		if direction.Magnitude > 0.05 then
+			root.CFrame = root.CFrame + direction.Unit * Fly.Speed * math.clamp(dt or 0.016, 0, 0.05)
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+function Fly.SetMode(mode)
+	Fly.Mode = (mode == "Velocity") and "Velocity" or "CFrame"
+end
+
+function Fly.SetSpeed(value)
+	Fly.Speed = math.clamp(tonumber(value) or Fly.Speed, Fly.Min, Fly.Max)
+end
+
+function Fly.SetEnabled(state, silent)
+	state = state == true
+	if state == Fly.Enabled then return end
+	if state then
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not humanoid or not root then
+			if not silent then createNotification("Fly", "Spawn in before flying.", "Warning") end
+			task.defer(function() if UI.ToggleRefs.Fly then UI.ToggleRefs.Fly.Set(false, false) end end)
+			return
+		end
+		Fly.Enabled = true
+		humanoid.PlatformStand = true
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		if not Fly.Connection then Fly.Connection = RunService.RenderStepped:Connect(Fly.Apply) end
+		if not silent then createNotification("Fly", "Fly enabled. W A S D, Space up, Ctrl down.", "Success") end
+	else
+		Fly.Enabled = false
+		if Fly.Connection then
+			Fly.Connection:Disconnect()
+			Fly.Connection = nil
+		end
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if root then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+		if humanoid then
+			pcall(function()
+				humanoid.PlatformStand = false
+				humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+			end)
+		end
+		if not silent then createNotification("Fly", "Fly disabled.") end
+	end
+end
+
+player.CharacterAdded:Connect(function(character)
+	task.wait(0.4)
+	if not Fly.Enabled then return end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if humanoid and root then
+		humanoid.PlatformStand = true
+		root.AssemblyLinearVelocity = Vector3.zero
+	end
+end)
 
 Teleport.Locations = {
 	{ Name = "Acid", Position = Vector3.new(-113, 14, -625) },
@@ -2986,7 +3120,7 @@ function Items.RunPriorityAutoCollect(mode)
 				end
 			end)
 		end
-		task.wait(0.5)
+		task.wait(0.55)
 	end
 	setMovementPaused(false)
 end
@@ -3574,9 +3708,9 @@ Combat = {
 	HitboxRefreshInterval = 0.5, LastHitboxRefresh = 0, PlayerTpButtonsEnabled = false,
 	PlayerTpButtonGuis = {}, PlayerTpButtonConnections = {}, PlayerTpButtonPlayerConnections = {},
 	PlayerTpButtonPlayerAddedConnection = nil, AutoGloveTapEnabled = false, AutoGloveTapConnection = nil,
-	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.18, AutoGloveTapScanInterval = 0.3,
+	AutoGloveTapThread = nil, AutoGloveTapDebounce = 0.24, AutoGloveTapScanInterval = 0.35,
 	LastAutoGloveTap = 0, LastAutoGloveScan = 0, SlapAuraEnabled = false, SlapAuraThread = nil,
-	SlapAuraRange = 20, SlapAuraInterval = 0.45, SlapAuraRangePart = nil, AutoWinEnabled = false,
+	SlapAuraRange = 20, SlapAuraInterval = 0.6, SlapAuraRangePart = nil, AutoWinEnabled = false,
 	AutoWinMode = "One at a time", KillTargetPlayer = nil, KillTeleportEnabled = false,
 	KillTargetDropdown = nil, GloveTpSlapEnabled = false, GloveTpSlapConnections = {},
 	GloveTpSlapCharacterConnections = {}, GloveTpSlapCharacterAddedConnection = nil, LastGloveTpSlap = 0,
@@ -4760,11 +4894,26 @@ function Anti.GetStaffKeyword(message)
 	return nil
 end
 
+-- The movement script hooks __namecall and swallows Kick calls, so flip its
+-- anti-kick flag off for a moment to make sure this actually leaves the game.
+function Anti.SafeKick(message)
+	local environment = type(getgenv) == "function" and getgenv() or nil
+	local movementState = environment and environment.SVC
+	local previous = movementState and movementState.antiKick
+	if movementState then movementState.antiKick = false end
+	pcall(function() player:Kick(message) end)
+	if movementState then
+		task.delay(0.5, function()
+			if movementState then movementState.antiKick = previous end
+		end)
+	end
+end
+
 function Anti.HandleStaffChat(speaker, message)
 	if not Anti.StaffEnabled or speaker == player then return end
 	local keyword = Anti.GetStaffKeyword(message)
 	if not keyword then return end
-	player:Kick("Anti-Staff detected chat from " .. (speaker and speaker.Name or "Unknown") .. ": " .. tostring(message) .. " [" .. tostring(keyword) .. "]")
+	Anti.SafeKick("Anti-Staff detected chat from " .. (speaker and speaker.Name or "Unknown") .. ": " .. tostring(message) .. " [" .. tostring(keyword) .. "]")
 end
 
 function Anti.HookStaffPlayer(targetPlayer)
@@ -5136,9 +5285,9 @@ end
 
 function Teleport.GetOptimizedCooldownSettingsForPing(ping)
 	ping = tonumber(ping) or 131
-	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.5, MaxStrikes = 4 } end
-	if ping <= 130 then return { FLock = 0.2, TPDebounce = 0.3, MaxStrikes = 5 } end
-	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 4 }
+	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.55, MaxStrikes = 3 } end
+	if ping <= 130 then return { FLock = 0.2, TPDebounce = 0.45, MaxStrikes = 4 } end
+	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 3 }
 end
 
 function Teleport.ApplyAutoOptimizedCooldownSettings(ping, silent)
@@ -5574,7 +5723,7 @@ local function PortedSections()
 	end
 
 	function Combat.SetSlapAuraSpeed(mode)
-		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.25 or 0.45
+		Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.32 or 0.6
 	end
 
 	local autoWinTarget = nil
@@ -5637,15 +5786,19 @@ local function PortedSections()
 						end
 						local targetRoot = AutoWinGetRoot(autoWinTarget)
 						if targetRoot then
-							root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
-							root.AssemblyLinearVelocity = Vector3.zero
+							if not Net.Teleport(root, targetRoot.CFrame * CFrame.new(3, 0, 0)) then
+								root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
+								root.AssemblyLinearVelocity = Vector3.zero
+							end
 						end
 					else
 						autoWinTarget = AutoWinGetClosestPlayer(true)
 						local targetRoot = AutoWinGetRoot(autoWinTarget)
 						if targetRoot and not AutoWinIsRagdolled(autoWinTarget) then
-							root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
-							root.AssemblyLinearVelocity = Vector3.zero
+							if not Net.Teleport(root, targetRoot.CFrame * CFrame.new(3, 0, 0)) then
+								root.CFrame = targetRoot.CFrame * CFrame.new(3, 0, 0)
+								root.AssemblyLinearVelocity = Vector3.zero
+							end
 							autoWinHitCount += 1
 							if autoWinHitCount >= AUTO_WIN_TARGETS_BEFORE_PAUSE then
 								autoWinHitCount = 0
@@ -5805,12 +5958,12 @@ local function PortedSections()
 				else
 					local originalCFrame = localRoot.CFrame
 					Net.Teleport(localRoot, targetRoot.CFrame)
-					task.wait(0.5)
+					task.wait(0.6)
 					if Combat.KillTeleportEnabled then
 						local currentRoot = KillGetLocalRoot()
 						if currentRoot then Net.Teleport(currentRoot, originalCFrame) end
 					end
-					task.wait(0.5)
+					task.wait(0.6)
 				end
 			end
 			killLoopRunning = false
@@ -6112,7 +6265,7 @@ local function PortedSections()
 					end
 				end
 			end
-			task.wait(0.35)
+			task.wait(0.5)
 		end
 	end)
 
@@ -6132,7 +6285,7 @@ local function PortedSections()
 					if object:IsA("BasePart") and object.Name == "Lava" then object:Destroy() end
 				end
 			end
-			task.wait(0.5)
+			task.wait(0.8)
 		end
 	end)
 
@@ -8168,6 +8321,7 @@ function UI.GetRecommendedFeatureState(key)
 	elseif key == "ZoneCenterPush" then return Anti.ZoneCenterPushEnabled == true
 	elseif key == "HideUsername" then return UI.HideUsernameEnabled == true
 	elseif key == "WalkSpeed" then return Speed.Enabled == true
+	elseif key == "Fly" then return Fly.Enabled == true
 	end
 	local toggle = UI.ToggleRefs[key]
 	if toggle and toggle.Get then return toggle.Get() == true end
@@ -8266,6 +8420,9 @@ AddToggle(TabMain, "Infinite yeet", "Lets you jump INFINITE", false, UI.SetInfin
 AddToggle(TabMain, "Instant Landing", "SNAPS U TO THE CRYSTAL THE SECOND U LAND", false, UI.SetInstantLand, "InstantLand")
 AddToggle(TabMain, "Walk Speed", "Velocity speed, WalkSpeed stays 16 so nothing flags", false, Speed.SetEnabled, "WalkSpeed")
 AddSlider(TabMain, "Walk Speed Value", "How fast velocity speed pushes u", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
+AddToggle(TabMain, "Fly", "Free flight. WASD + Space up, Ctrl down", false, Fly.SetEnabled, "Fly")
+AddSlider(TabMain, "Fly Speed", "How fast fly moves (keep under 80 if it kicks)", Fly.Min, Fly.Max, Fly.Speed, Fly.Step, Fly.SetSpeed, "FlySpeed")
+AddDropdown(TabMain, "Fly Mode", "CFrame is smooth, Velocity is engine physics", { "CFrame", "Velocity" }, Fly.Mode, Fly.SetMode, "FlyMode")
 AddToggle(TabMain, "Player Stats ESP", "ESP = ENABLED", false, UI.SetPlayerStatsESP, "PlayerESP")
 AddToggle(TabMain, "Item ESP", "ESP ENABLED", false, UI.SetItemESP, "ItemESP")
 AddToggle(TabMain, "Auto Rejoin", "Rejoins after death or disconnect", false, UI.SetAutoRejoin, "AutoRejoin")
@@ -8397,6 +8554,7 @@ if sharedEnvironment then
 		pcall(function() UI.SetAutoRejoin(false, true) end)
 		pcall(function() UI.SetInfiniteJump(false, true) end)
 		pcall(function() Speed.SetEnabled(false, true) end)
+		pcall(function() Fly.SetEnabled(false, true) end)
 		pcall(function() Anti.SetStaffEnabled(false) end)
 		pcall(function() Anti.SetAcidLava(false) end)
 		pcall(function() Anti.SetHideUnderMap(false) end)
@@ -8435,6 +8593,7 @@ if sharedEnvironment then
 		Combat = Combat,
 		Anti = Anti,
 		Speed = Speed,
+		Fly = Fly,
 		Net = Net,
 		Preferences = Preferences,
 		Toggles = _windToggles,
