@@ -8797,7 +8797,7 @@ end
 		title.Size = UDim2.new(1, -50, 1, 0)
 		title.BackgroundTransparency = 1
 		title.Font = TERM_FONT
-		title.Text = "《《T3LEP0RT_T3RM1N@L》》"
+		title.Text = "SHOUTOUT TO TIKTOK rjoshua7"
 		title.TextColor3 = TERM_ACCENT
 		title.TextSize = isTouchDevice and 15 or 14
 		title.TextXAlignment = Enum.TextXAlignment.Left
@@ -9090,8 +9090,8 @@ end
 -- =====================================================================
 local Merry = {
 	Enabled = false, AutoSlapEnabled = false, KillLoopEnabled = false,
-	Reach = 1.4, Loop = nil, LastStatusAt = 0, LastKillAt = 0, KillInterval = 1.1,
-	StatusLabel = nil, KillBusy = false, LoopInterval = 0.18
+	Reach = 4.4, Loop = nil, LastStatusAt = 0, LastKillAt = 0, KillInterval = 6.1,
+	StatusLabel = nil, KillBusy = false, LoopInterval = 3.18
 }
 
 function Merry.GetRoot()
@@ -9267,26 +9267,26 @@ end
 
 -- Merry tab body
 local merryStatus = TabMerry:Paragraph({
-	Title = "MERRY STATUS",
+	Title = "MERRY SHITNESS BETA >can cause kick<",
 	Desc = "> PING --- MS | QUEUE 00 | REACH 1.4x | TARGETS 00 | TOKENS 6/6",
 	Color = Color3.fromRGB(0, 255, 120),
 })
 Merry.StatusLabel = (type(merryStatus) == "table" and (merryStatus.TextLabel or merryStatus.Label)) or nil
 
-AddToggle(TabMerry, "MERRY MODE", "Master switch: auto slap, heal, anti-ragdoll, pickup, item esp, quick bar", false, Merry.SetMaster, "MerryMode")
-AddToggle(TabMerry, "Merry Auto Slap", "Slaps anything inside your reach automatically", false, Merry.SetAutoSlap, "MerryAutoSlap")
-AddToggle(TabMerry, "Merry Kill Loop", "Teleports to a random in-reach target, slaps, repeats", false, Merry.SetKillLoop, "MerryKillLoop")
-AddSlider(TabMerry, "Merry Reach", "Reach multiplier for every Merry action", 0.5, 3, 1.4, 0.1, Merry.SetReach, "MerryReach")
+AddToggle(TabMerry, "MERRY MODE", "beta can cause kick", false, Merry.SetMaster, "MerryMode")
+AddToggle(TabMerry, "Merry Auto Slap", "beta can cause kick", false, Merry.SetAutoSlap, "MerryAutoSlap")
+AddToggle(TabMerry, "Merry Kill Loop", "beta can cause kick", false, Merry.SetKillLoop, "MerryKillLoop")
+AddSlider(TabMerry, "Merry Reach", "beta can cause kick", 0.5, 3, 1.4, 0.1, Merry.SetReach, "MerryReach")
 
-AddButton(TabMerry, "Slap All In Reach", "One pass over every target inside reach", "zap", Merry.SlapAllNow)
-AddButton(TabMerry, "Kill All Sweep", "Teleports through every target then returns", "skull", Merry.KillAllNow)
-AddButton(TabMerry, "Goto Nearest", "Jump to the closest player", "crosshair", Merry.GotoNearest)
-AddButton(TabMerry, "Goto Crate", "Jump to the closest meteor crate", "box", Merry.GotoCrate)
-AddButton(TabMerry, "Toggle Under Map", "Hide below the map or come back up", "arrow-down", Merry.UnderMap)
-AddButton(TabMerry, "Open Teleport Menu", "Full terminal teleport panel", "map", function() UI.OpenTeleportMenu() end)
+AddButton(TabMerry, "Slap All In Reach", "beta can cause kick", "zap", Merry.SlapAllNow)
+AddButton(TabMerry, "Kill All Sweep", "beta can cause kick", "skull", Merry.KillAllNow)
+AddButton(TabMerry, "Goto Nearest", "beta can cause kick", "crosshair", Merry.GotoNearest)
+AddButton(TabMerry, "Goto Crate", "beta can cause kick", "box", Merry.GotoCrate)
+AddButton(TabMerry, "Toggle Under Map", "beta can cause kick", "arrow-down", Merry.UnderMap)
+AddButton(TabMerry, "Open Teleport Menu", "this is safe tested", "map", function() UI.OpenTeleportMenu() end)
 
-AddToggle(TabMerry, "Glove TP Slap", "Click or tap to teleport slap the nearest player", false, Combat.SetGloveTpSlap, "MerryGloveTp")
-AddToggle(TabMerry, "Mobile Quick Bar", "Floating jump / F / slap / map buttons", Preferences.QuickBar == true, Mobile.SetQuickBar, "MerryQuickBar")
+AddToggle(TabMerry, "Glove TP Slap", "beta can cause kick", false, Combat.SetGloveTpSlap, "MerryGloveTp")
+AddToggle(TabMerry, "Mobile Quick Bar", "beta can cause kick", Preferences.QuickBar == true, Mobile.SetQuickBar, "MerryQuickBar")
 AddButton(TabMerry, "Optimize Cooldowns For My Ping", "Sets safe strike, debounce and F lock from live ping", "gauge", function() Teleport.RunAutoOptimizeCooldownSettings() end)
 AddButton(TabMerry, "Panic Off", "Turns every Merry action back off", "power", function()
 	Merry.SetMaster(false)
@@ -9307,13 +9307,13 @@ AddToggle(TabMain, "Infinite yeet", "Lets you jump INFINITE", false, UI.SetInfin
 AddToggle(TabMain, "Instant Landing", "SNAPS U TO THE CRYSTAL THE SECOND U LAND", false, UI.SetInstantLand, "InstantLand")
 AddToggle(TabMain, "Walk Speed", "Velocity speed, WalkSpeed stays 16 so nothing flags", false, Speed.SetEnabled, "WalkSpeed")
 AddSlider(TabMain, "Walk Speed Value", "How fast velocity speed pushes u", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
-AddToggle(TabMain, "Fly", "Free flight. WASD + Space up, Ctrl down", false, Fly.SetEnabled, "Fly")
-AddSlider(TabMain, "Fly Speed", "How fast fly moves (keep under 80 if it kicks)", Fly.Min, Fly.Max, Fly.Speed, Fly.Step, Fly.SetSpeed, "FlySpeed")
-AddDropdown(TabMain, "Fly Mode", "CFrame is smooth, Velocity is engine physics", { "CFrame", "Velocity" }, Fly.Mode, Fly.SetMode, "FlyMode")
+AddToggle(TabMain, "Fly", "beta can cause ban instead use the align fly in merry shitness", false, Fly.SetEnabled, "Fly")
+AddSlider(TabMain, "Fly Speed", "beta can cause ban use merry shitness align fly", Fly.Min, Fly.Max, Fly.Speed, Fly.Step, Fly.SetSpeed, "FlySpeed")
+AddDropdown(TabMain, "Fly Mode", "use merry shitness tab align fly", { "CFrame", "Velocity" }, Fly.Mode, Fly.SetMode, "FlyMode")
 AddToggle(TabMain, "Player Stats ESP", "ESP = ENABLED", false, UI.SetPlayerStatsESP, "PlayerESP")
 AddToggle(TabMain, "Item ESP", "ESP ENABLED", false, UI.SetItemESP, "ItemESP")
 AddToggle(TabMain, "Auto Rejoin", "Rejoins after death or disconnect", false, UI.SetAutoRejoin, "AutoRejoin")
-AddToggle(TabMain, "mr ducks his settings", "Slap Aura, ESP, anti-ragdoll, sorting, rejoin, and item menu", false, UI.SetRecommendedSettings, "RecommendedSettings")
+AddToggle(TabMain, "tiktok rjoshua7 settings very op", "Slap Aura, ESP, anti-ragdoll, sorting, rejoin, and item menu", false, UI.SetRecommendedSettings, "RecommendedSettings")
 
 local _, autoCollectRef = AddToggle(TabItems, "Auto collect", "GETS ITEMS AFTER U JUMPED", false, Items.SetAutoCollect, "AutoCollect")
 Items.AutoCollectToggle = autoCollectRef
@@ -9362,7 +9362,7 @@ Items.EarlyAutoCollectToggle = earlyCollectRef
 
 AddButton(TabSafety, "Auto optimize cooldown settings", "Checks ping and updates cooldown settings", "gauge", function() Teleport.RunAutoOptimizeCooldownSettings() end)
 AddToggle(TabSafety, "Anti-Staff", "Leaves when recording keywords detected FUCKING TENCELL", false, Anti.SetStaffEnabled, "AntiStaff")
-AddToggle(TabSafety, "Anti-VoteKick", "Auto-votes on any votekick before it lands (also in the green TOOLS tab)", false, AntiVoteKick.SetEnabled, "AntiVoteKick")
+AddToggle(TabSafety, "Anti-VoteKick", "beta can do nothing", false, AntiVoteKick.SetEnabled, "AntiVoteKick")
 AddToggle(TabSafety, "Hide under map", "Hides your character below the map DUMMY", false, Anti.SetHideUnderMap, "HideUnderMap")
 AddToggle(TabSafety, "Anti-Ragdoll / Anti-Slap", "Invisible cage on knockback ANTI RAGGDOLL", false, Combat.SetAntiSlap, "AntiRagdoll")
 AddToggle(TabSafety, "Anti Acid", "DELETES THE ACID FOLDERS SO IT CANT KILL U", false, Anti.SetAntiAcid, "AntiAcid")
