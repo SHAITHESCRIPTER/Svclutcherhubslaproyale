@@ -180,7 +180,7 @@ player.CharacterAdded:Connect(function(character)
 	table.clear(Net.LastPartFire)
 	local humanoid = character:WaitForChild("Humanoid", 5)
 	if humanoid then
-		task.delay(0.2, function() Net.CaptureHumanoid(humanoid) end)
+		task.delay(0.3, function() Net.CaptureHumanoid(humanoid) end)
 	end
 end)
 
@@ -410,9 +410,9 @@ Main.CodeSearchOrigin = Vector3.new(464, 29, 323)
 Main.CodeSearchRadius = 180
 Main.KeypadSearchRadius = 170
 
-Teleport.DefaultMaxStrikes = 3
-Teleport.DefaultCooldown = 6.0
-Teleport.DefaultDebounce = 0.55
+Teleport.DefaultMaxStrikes = 4
+Teleport.DefaultCooldown = 5.0
+Teleport.DefaultDebounce = 0.60
 Teleport.DefaultPostFLock = 0.2
 Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
 Teleport.Cooldown = Teleport.DefaultCooldown
@@ -425,7 +425,7 @@ Teleport.BlockFUntil = 0
 Teleport.BusTopRidePlatform = nil
 Teleport.BusTopRideConnection = nil
 Teleport.BusTopRideLastCFrame = nil
-Teleport.StabilityWait = 2.5
+Teleport.StabilityWait = 2.9
 Teleport.LastJumpAt = 0
 Teleport.LastRagdolledAt = 0
 Teleport.LastBusLandingAt = 0
@@ -503,7 +503,7 @@ Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
 
 -- Speed: velocity injection. WalkSpeed is never touched.
-local Speed = { Enabled = false, Value = 32, Min = 16, Max = 120, Step = 2, Connection = nil, LastApplied = 0 }
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 55, Step = 2, Connection = nil, LastApplied = 0 }
 
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
@@ -602,7 +602,7 @@ function Fly.Apply(dt)
 	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics then return end
 	if humanoid.PlatformStand ~= true then humanoid.PlatformStand = true end
 	local direction = Fly.GetDirection()
-	if Fly.Mode == "Velocity" then
+	if Fly.Mode == "velocity" then
 		if direction.Magnitude > 0.05 then
 			root.AssemblyLinearVelocity = direction.Unit * Fly.Speed
 		else
@@ -1017,11 +1017,11 @@ function Teleport.ResetStrikesIfReady()
 end
 
 function Teleport.ShowWarning(secondsText)
-	Notify.Show("Cooldown", "Wait " .. secondsText .. " before teleporting again.", "Warning", nil, 2.2, true)
+	Notify.Show("Cooldown", "Wait " .. secondsText .. " before teleporting again.", "Warning", nil, 2.6, true)
 end
 
 function Teleport.ShowStabilityWarning(reason, secondsLeft)
-	Notify.Show("Teleport", reason .. " Wait " .. tostring(math.max(1, math.ceil(secondsLeft))) .. " seconds.", "Warning", nil, 2.2, true)
+	Notify.Show("Teleport", reason .. " Wait " .. tostring(math.max(1, math.ceil(secondsLeft))) .. " seconds.", "Warning", nil, 2.6, true)
 end
 
 function Teleport.IsLocalRagdolled(character, humanoid)
@@ -2372,7 +2372,7 @@ function Items.StartCrateWatcher()
 				end
 			end
 			Items.CrateWatcherStarting = false
-			print("[OP Slap Royale] Crate watcher could not find Shipments.Crates.")
+			print("(SVCLUTCHER HUB) Crate watcher could not find Shipments.Crates.")
 		end)
 		return
 	end
@@ -2679,7 +2679,7 @@ function pressF(skipPickupLock)
 		local deadline = os.clock() + 12
 		while not skipPickupLock and os.clock() < (Teleport.BlockFUntil or 0) and os.clock() < deadline do
 			if Items.EarlyBusFBlockActive == true or Items.BusLandingFBlockActive == true then return end
-			task.wait(0.03)
+			task.wait(0.04)
 		end
 		if not skipPickupLock and Items.IsPickupInputLocked() then return end
 		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
@@ -2850,7 +2850,7 @@ local autoPermanentToggle = nil
 local autoPermanentThread = nil
 local autoPermanentSeenAt = {}
 local lastAutoPermanentUseAt = 0
-local AUTO_PERMANENT_USE_DEBOUNCE = 0.05
+local AUTO_PERMANENT_USE_DEBOUNCE = 0.06
 local AUTO_PERMANENT_SCAN_INTERVAL = 0.05
 local runAutoUsePermanentItems = nil
 local toolUseBusy = false
@@ -2896,7 +2896,7 @@ function Items.ForceAutoPermanentItemsOff()
 	task.defer(function()
 		if autoPermanentToggle and autoPermanentToggle.Set then autoPermanentToggle.Set(false, false) end
 	end)
-	task.delay(0.35, function()
+	task.delay(0.40, function()
 		if Items.AutoCollectEnabled or Items.EarlyAutoCollectEnabled then
 			autoPermanentEnabled = false
 			if autoPermanentToggle and autoPermanentToggle.Set then autoPermanentToggle.Set(false, false) end
@@ -2947,7 +2947,7 @@ function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName
 		while Items.IsPriorityCollectEnabled(mode) and os.clock() < stopAt and isSameItemStillThere(itemObject, itemPart, itemName) do
 			if mode ~= "Auto" and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) then break end
 			Items.UsePickupInput(itemObject, itemPart)
-			task.wait(0.08)
+			task.wait(0.09)
 		end
 	end)
 end
@@ -3029,7 +3029,7 @@ function Items.StartEarlyAutoCollectZeroPauseWatcher()
 			elseif sawTimer and lastNumber and lastNumber <= 1 then
 				break
 			end
-			task.wait(0.1)
+			task.wait(0.2)
 		end
 		if Items.EarlyAutoCollectEnabled and not Items.EarlyAutoCollectZeroPauseTriggered then
 			Items.EarlyAutoCollectZeroPauseTriggered = true
@@ -3062,7 +3062,7 @@ function Items.RunPriorityAutoCollect(mode)
 			elseif Items.EarlyAutoCollectSawTimer then
 				break
 			end
-			task.wait(0.1)
+			task.wait(0.2)
 		end
 	end
 	if not Items.IsPriorityCollectEnabled(mode) then
@@ -4167,9 +4167,9 @@ function Combat.SetSlapAura(state, silent)
 	Combat.SlapAuraEnabled = state == true
 	if Combat.SlapAuraEnabled then
 		Combat.StartSlapAura()
-		if not silent then createNotification("Slap Aura", "Slap Aura enabled.", "Success") end
+		if not silent then createNotification("Slap Aura", "Slap Aura enabled. SUB 2 SVCLUTCHER", "Success") end
 	elseif not silent then
-		createNotification("Slap Aura", "Slap Aura disabled.")
+		createNotification("Slap Aura", "Slap Aura disabled.SUB 2 SVCLUTCHER")
 	end
 end
 
