@@ -1590,7 +1590,7 @@ Items.SearchCache = {}
 Items.SearchChildrenCache = {}
 Items.SearchCacheBusy = false
 Items.LastSearchCacheAt = 0
-Items.SearchCacheCooldown = 60
+Items.SearchCacheCooldown = 90
 Items.SearchCacheDirty = true
 Items.SearchCacheRoot = nil
 Items.SearchCacheRootConnections = {}
@@ -2947,7 +2947,7 @@ function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName
 		while Items.IsPriorityCollectEnabled(mode) and os.clock() < stopAt and isSameItemStillThere(itemObject, itemPart, itemName) do
 			if mode ~= "Auto" and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) then break end
 			Items.UsePickupInput(itemObject, itemPart)
-			task.wait(0.09)
+			task.wait(0.1)
 		end
 	end)
 end
@@ -3103,7 +3103,7 @@ function Items.RunPriorityAutoCollect(mode)
 		if not itemName then
 			if isItemScanLoading() then
 				emptyTargetCount = 0
-				task.wait(0.05)
+				task.wait(0.08)
 				continue
 			end
 			if not Items.FullPriorityCollectUnlocked then
@@ -8586,9 +8586,9 @@ AddButton(TabMain, "Open Teleport Menu", "GOTO = ALL U KNOW WHAT THIS DOES", "ma
 AddToggle(TabMain, "Early Bus YEET", "YEETS U OUT OF BUS LIKE A MAD TRUCK DRIVER", false, UI.SetAutoEarlyBusJump, "EarlyBusJump")
 AddToggle(TabMain, "Infinite yeet", "Lets you jump INFINITE", false, UI.SetInfiniteJump, "InfiniteJump")
 AddToggle(TabMain, "Instant Landing", "SNAPS U TO THE CRYSTAL THE SECOND U LAND", false, UI.SetInstantLand, "InstantLand")
-AddToggle(TabMain, "Walk Speed", "Velocity speed, WalkSpeed stays 16 so nothing flags", false, Speed.SetEnabled, "WalkSpeed")
+AddToggle(TabMain, "Walk Speed", "Velocity speed, DONT USE GOTO MOVEMENT UI", false, Speed.SetEnabled, "WalkSpeed")
 AddSlider(TabMain, "Walk Speed Value", "How fast velocity speed pushes u", Speed.Min, Speed.Max, Speed.Value, Speed.Step, Speed.SetValue, "WalkSpeedValue")
-AddToggle(TabMain, "Fly", "Free flight. WASD + Space up, Ctrl down", false, Fly.SetEnabled, "Fly")
+AddToggle(TabMain, "Fly", "dont use this use movement tab", false, Fly.SetEnabled, "Fly")
 AddSlider(TabMain, "Fly Speed", "How fast fly moves (keep under 80 if it kicks)", Fly.Min, Fly.Max, Fly.Speed, Fly.Step, Fly.SetSpeed, "FlySpeed")
 AddDropdown(TabMain, "Fly Mode", "CFrame is smooth, Velocity is engine physics", { "CFrame", "Velocity" }, Fly.Mode, Fly.SetMode, "FlyMode")
 AddToggle(TabMain, "Player Stats ESP", "ESP = ENABLED", false, UI.SetPlayerStatsESP, "PlayerESP")
@@ -8616,7 +8616,7 @@ AddButton(TabItems, "Drop Temp Items", "Drops non-permanent held items quickly U
 AddButton(TabItems, "Meteor Crate", "Teleports to nearest meteor crate USELESS", "box", Items.TeleportToCrate)
 AddToggle(TabItems, "Auto goto crate", "SITS ON THE CLOSEST CRATE UNTIL IT BREAKS", false, Items.SetAutoGotoCrate, "AutoGotoCrate")
 AddToggle(TabItems, "Auto Bomb Bus", "DROPS A BOMB 10 SECONDS INTO THE BUS", false, Items.SetAutoBombBus, "AutoBombBus")
-AddToggle(TabItems, "Get all items", "SNAPS TO EVERY ITEM NO NOCLIP CAN CLIP GROUND", false, Items.SetGetAllItems, "GetAllItems")
+AddToggle(TabItems, "Get all items can cause kick", "SNAPS TO EVERY ITEM NO NOCLIP CAN CLIP GROUND", false, Items.SetGetAllItems, "GetAllItems")
 
 AddButton(TabTeleports, "Teleport On School Bus", "Teleports you on top of the school bus HEHEHEHEHEEEE", "bus-front", Teleport.ToSchoolBusTop)
 AddButton(TabTeleports, "Lobby Hider", "STICKS U ABOVE THE LOBBY CEILING", "home", Teleport.ToLobbyHider)
@@ -8638,7 +8638,7 @@ AddToggle(TabCombat, "Kill Player (Can cause kicks)", "TELEPORTS ON THE TARGET O
 AddButton(TabBETA, "Collect Crates", "Teleports under each crate and collects them in order USELESS", "box", Items.CollectCrates)
 AddToggle(TabBETA, "Auto collect crates", "Rapidly slaps tracked meteor crates USELESS", false, Items.SetFastCollectCrates, "FastCollectCrates")
 AddToggle(TabBETA, "Crate Aura", "Slaps nearby meteor crates without teleporting USELESS", false, Items.SetCrateAura, "CrateAura")
-local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect", "10 9 8 7 6 5 4 SLOOOOORP OOH DELICIOUS ITEMS", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
+local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect CAN CAUSE KICK", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
 Items.EarlyAutoCollectToggle = earlyCollectRef
 
 AddButton(TabSafety, "Auto optimize cooldown settings", "Checks ping and updates cooldown settings", "gauge", function() Teleport.RunAutoOptimizeCooldownSettings() end)
