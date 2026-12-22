@@ -20,6 +20,27 @@ FIX LOG (anticheat + lag):
 - GetAllItems snap instead of tween; hide-username scan throttled; ESP/ItemESP/bomb/zone/crate loops slowed.
 - Anti-Staff kick bypasses the movement script's __namecall Kick hook so it actually leaves.
 - Native Fly kept (CFrame + Velocity modes) with respawn re-apply.
+
+FIX LOG (get-items anticheat pass):
+- Every F press now funnels through one Pickup gate: single in flight, 0.11s floor, real prompt
+  HoldDuration held instead of a 50ms poke. Two owners can no longer stack key events.
+- ProximityPromptService switching is owned by RefreshPickupLock alone and self-heals; the
+  pickup thread no longer writes the service blind.
+- Get all items: routed through Net.RunTeleport (gets LastTeleportAt + random spread, tight 0.45
+  radius), ground-solved landing instead of a fixed +2 stud offset, humanoid state reset, velocity
+  zeroed twice, ItemId dedupe, 18 stud reconciliation check before the remote fires, noclip settles
+  for 2.2s after each grab so the humanoid regains floor detection.
+- Auto collect no longer teleports while ragdolled/physics: ignoreStability still skips the wait
+  gate, but the humanoid state is re-checked by hand before the snap and the character lookup is
+  reused instead of doubled.
+- Tool Activate now spends Net tokens with a 0.1s floor, so Use All Items / spheres / cubes can no
+  longer outrun the bucket that already guards slaps.
+- Crate slaps require an actually equipped glove and the intervals sit above Net.SamePartGap, so no
+  more silently dropped swings. Crate runs get a real 2.5s cooldown after finishing.
+- Net.RunTeleport zeroes velocity again on the next Heartbeat (engine re-applies gravity the frame
+  after the snap).
+- Items.ShouldFinishEarlyAutoCollectPermanents defined (was a latent nil call).
+- Auto pickup scans name-first so getLiveItemPart only runs on real items.
 ]]
 
 print("[SVCLUTCHER HUB] no-tween random TP + tools tab + anti votekick loaded")
@@ -150,6 +171,14 @@ function Net.RunTeleport(root, cframe, lookAt)
 	root.CFrame = goal
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
+	-- the engine pulls gravity again next frame; zero once more inside the guard
+	task.spawn(function()
+		RunService.Heartbeat:Wait()
+		if root and root.Parent then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+	end)
 	Net.LastTeleportAt = os.clock()
 	Net.Stats.Teleports += 1
 	return true
@@ -168,6 +197,66 @@ function Net.Teleport(root, cframe, lookAt)
 	local ok, result = pcall(Net.RunTeleport, root, cframe, lookAt)
 	Net.Busy = false
 	return ok and result == true
+end
+
+-- Single funnel for every F press in the hub. One press in flight, hard floor on
+-- the gap, and the press is held for the real prompt HoldDuration so the server
+-- sees a legitimate input length instead of a 50ms poke.
+local Pickup = {
+	LastPressAt = 0, MinGap = 0.11, InFlight = false, ServiceOff = false,
+}
+
+function Pickup.Claim()
+	if Pickup.InFlight then return false end
+	local now = os.clock()
+	if now - Pickup.LastPressAt < Pickup.MinGap then return false end
+	Pickup.InFlight = true
+	Pickup.LastPressAt = now
+	return true
+end
+
+function Pickup.Release() Pickup.InFlight = false end
+
+function Pickup.EnableService()
+	if not Pickup.ServiceOff then return end
+	Pickup.ServiceOff = false
+	pcall(function() ProximityPromptService.Enabled = true end)
+end
+
+function Pickup.DisableService()
+	if Pickup.ServiceOff then return end
+	Pickup.ServiceOff = true
+	pcall(function() ProximityPromptService.Enabled = false end)
+end
+
+function Pickup.HoldDurationNear(root)
+	if not root then return 0 end
+	local best = 0
+	local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(root.Position, 14) end)
+	if ok and parts then
+		for _, part in ipairs(parts) do
+			for _, child in ipairs(part:GetChildren()) do
+				if child:IsA("ProximityPrompt") and child.Enabled then
+					best = math.max(best, child.HoldDuration or 0)
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- Tool activation has to spend the same bucket the slap remote does, otherwise
+-- Use All Items / spheres / cubes fire Activate with no ceiling at all.
+local lastToolActivateAt = 0
+local TOOL_ACTIVATE_GAP = 0.1
+
+local function ActivateGated(tool)
+	if not tool or not tool.Parent or Net.Tokens < 1 then return false end
+	local now = os.clock()
+	if now - lastToolActivateAt < TOOL_ACTIVATE_GAP then return false end
+	Net.Tokens -= 1
+	lastToolActivateAt = now
+	return pcall(function() tool:Activate() end)
 end
 
 Net.CaptureHumanoid(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
@@ -460,7 +549,7 @@ Items.AutoPickupTouchedConnection = nil
 Items.AutoPickupTouchEndedConnection = nil
 Items.AutoPickupThread = nil
 Items.AutoPickupTouching = {}
-Items.AutoPickupScanInterval = 0.25
+Items.AutoPickupScanInterval = 0.35
 Items.AutoPickupFollowInterval = 0.05
 Items.LastAutoPickupFollowAt = 0
 Items.Crates = {}
@@ -471,11 +560,11 @@ Items.CrateWatcherRoot = nil
 Items.CrateWatcherStarting = false
 Items.CrateCollectPart = nil
 Items.CollectCratesBusy = false
-Items.CollectCratesSlapInterval = 0.11
+Items.CollectCratesSlapInterval = 0.13
 Items.CrateCollectSlaps = 8
 Items.FastCollectCratesEnabled = false
 Items.FastCollectCratesThread = nil
-Items.FastCollectCratesInterval = 0.13
+Items.FastCollectCratesInterval = 0.15
 Items.FastCollectCratesLastScan = 0
 Items.FastCollectCratesScanInterval = 1.5
 Items.FastCollectCratesBox = nil
@@ -490,14 +579,16 @@ Items.CrateUsedCache = {}
 Items.CrateUsedCacheInterval = 0.08
 Items.CrateAuraEnabled = false
 Items.CrateAuraThread = nil
-Items.CrateAuraInterval = 0.1
+Items.CrateAuraInterval = 0.13
 Items.LastCrateNotificationAt = 0
 Items.CrateNotificationCooldown = 3
 Items.AutoCollectCratesLastStart = 0
-Items.AutoCollectCratesStartCooldown = 1
+Items.AutoCollectCratesStartCooldown = 2.5
 Items.AutoBombBusEnabled = false
 Items.AutoGotoCrateEnabled = false
 Items.GetAllItemsEnabled = false
+Items.GetAllSeen = {}
+Items.GetAllSettleUntil = 0
 Items.CollectCratesMaxRuntime = 180
 Items.MovementPaused = false
 Items.LastCrateActivateAt = 0
@@ -1176,13 +1267,18 @@ function Teleport.StartBusLandingLock(duration)
 	end)
 end
 
+-- The prompt service switch is owned here and only here. Idempotent: calling it
+-- while already locked just re-arms for the newer unlock time, and it always
+-- ends with the service back on, so a stale call can never leak it off.
 function Teleport.RefreshPickupLock()
+	Pickup.DisableService()
 	local unlockAt = Teleport.BlockFUntil
-	pcall(function() game:GetService("ProximityPromptService").Enabled = false end)
 	task.delay(math.max(0.05, unlockAt - os.clock()), function()
-		if Teleport.BlockFUntil <= unlockAt + 0.02 then
-			pcall(function() game:GetService("ProximityPromptService").Enabled = true end)
+		if Teleport.BlockFUntil > os.clock() + 0.02 then
+			Teleport.RefreshPickupLock()
+			return
 		end
+		Pickup.EnableService()
 	end)
 end
 
@@ -2252,6 +2348,7 @@ function Items.CollectCrates()
 			Items.RefreshCrates()
 		end)
 		Items.CollectCratesBusy = false
+		Items.AutoCollectCratesLastStart = os.clock()
 		setMovementPaused(false)
 		if ok then
 			Items.MoveUnderMapAfterCrates()
@@ -2322,12 +2419,13 @@ end
 
 function Items.SlapCrate(cratePart)
 	if not cratePart or not cratePart.Parent or not Items.CanSlapCrate(cratePart) then return false end
+	local tool = Combat.GetEquippedTool()
+	if not Combat.IsEquippedGloveTool(tool) then return false end
 	if not Net.QueueSlap(cratePart) then return false end
 	local now = os.clock()
 	if now - (Items.LastCrateActivateAt or 0) > 0.15 then
 		Items.LastCrateActivateAt = now
-		local tool = Combat.GetEquippedTool and Combat.GetEquippedTool()
-		if tool then pcall(function() tool:Activate() end) end
+		ActivateGated(tool)
 	end
 	return true
 end
@@ -2556,6 +2654,15 @@ primaryCollectOrder = autoCollectPriority
 
 Items.PermanentCollectStopOrder = { "True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion" }
 
+function Items.ShouldFinishEarlyAutoCollectPermanents()
+	for _, itemName in ipairs(Items.PermanentCollectStopOrder) do
+		for _, object in ipairs(getCollectibleSearchPool()) do
+			if itemNameMatches(object, itemName) and getLiveItemPart(object) then return false end
+		end
+	end
+	return true
+end
+
 local secondaryCollectOrder = {
 	"Sphere of Fury", "Tomahawk", "Gravitation Shard", "Healing Potion", "First Aid Kit",
 	"Cube of Ice", "Bomb", "Bombs", "Bandage", "Apple", "Forcefield Crystal", "Lightning Potion"
@@ -2673,21 +2780,31 @@ end
 local pressF
 
 function pressF(skipPickupLock)
-	local pressed = false
 	if not skipPickupLock and Items.IsPickupInputLocked() then return false end
-	pcall(function()
+	if not Pickup.Claim() then return false end
+	local pressed = false
+	local ok = pcall(function()
 		local deadline = os.clock() + 12
 		while not skipPickupLock and os.clock() < (Teleport.BlockFUntil or 0) and os.clock() < deadline do
-			if Items.EarlyBusFBlockActive == true or Items.BusLandingFBlockActive == true then return end
+			if Items.EarlyBusFBlockActive == true or Items.BusLandingFBlockActive == true then break end
 			task.wait(0.04)
 		end
 		if not skipPickupLock and Items.IsPickupInputLocked() then return end
+		local character, root = Wait.ForCharacter(player, 3)
+		if not root then return end
+		Pickup.EnableService()
+		local hold = Pickup.HoldDurationNear(root)
 		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-		task.wait(0.05)
+		if hold > 0.05 then
+			task.wait(math.min(hold + 0.05, 0.6))
+		else
+			task.wait(0.05)
+		end
 		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
 		pressed = true
 	end)
-	return pressed
+	Pickup.Release()
+	return ok and pressed
 end
 
 function Items.IsPickupInputLocked()
@@ -2728,17 +2845,24 @@ function Items.TrackAutoPickupItem(itemObject, itemPart, itemName)
 	Items.AutoPickupTouching[itemObject] = { Object = itemObject, Part = itemPart, Name = itemName }
 end
 
+local autoPickupNameLookup = nil
+local function getAutoPickupNameLookup()
+	if autoPickupNameLookup then return autoPickupNameLookup end
+	autoPickupNameLookup = {}
+	for _, itemName in ipairs(itemNames) do autoPickupNameLookup[normalizeName(itemName)] = itemName end
+	return autoPickupNameLookup
+end
+
 function Items.ScanAutoPickupItems()
 	local root = Items.GetAutoPickupRoot()
 	if not root then return end
+	local lookup = getAutoPickupNameLookup()
 	for _, object in ipairs(getCollectibleSearchPool()) do
-		local itemPart = getLiveItemPart(object)
-		if itemPart and Items.IsPartInsideAutoPickupZone(itemPart, root) then
-			for _, itemName in ipairs(itemNames) do
-				if itemNameMatches(object, itemName) then
-					Items.TrackAutoPickupItem(object, itemPart, itemName)
-					break
-				end
+		local itemName = lookup[normalizeName(object.Name)]
+		if itemName then
+			local itemPart = getLiveItemPart(object)
+			if itemPart and Items.IsPartInsideAutoPickupZone(itemPart, root) then
+				Items.TrackAutoPickupItem(object, itemPart, itemName)
 			end
 		end
 	end
@@ -2815,14 +2939,11 @@ function Items.StartAutoPickupThread()
 				else
 					shouldPressPickup = true
 					entry.Part = itemPart
-					if not Items.IsPickupInputLocked() then
-						pcall(function() ProximityPromptService.Enabled = true end)
-					end
 					if isTouchDevice then Items.UsePickupInput(itemObject, itemPart) end
 				end
 			end
 			if shouldPressPickup and not isTouchDevice then Items.UsePickupInput(nil, nil) end
-			task.wait(Items.AutoPickupScanInterval or 0.25)
+			task.wait(Items.AutoPickupScanInterval or 0.35)
 		end
 		Items.AutoPickupThread = nil
 	end)
@@ -2947,7 +3068,7 @@ function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName
 		while Items.IsPriorityCollectEnabled(mode) and os.clock() < stopAt and isSameItemStillThere(itemObject, itemPart, itemName) do
 			if mode ~= "Auto" and os.clock() < (Items.EarlyAutoCollectPauseUntil or 0) then break end
 			Items.UsePickupInput(itemObject, itemPart)
-			task.wait(0.09)
+			task.wait(0.13)
 		end
 	end)
 end
@@ -3099,6 +3220,13 @@ function Items.RunPriorityAutoCollect(mode)
 			task.wait(0.15)
 			continue
 		end
+		-- ignoreStability skipped the gate above, so re-check physics ownership by hand
+		local preCharacter, preRoot = Wait.ForCharacter(player, 5)
+		local preHumanoid = preCharacter and preCharacter:FindFirstChildOfClass("Humanoid")
+		if not preRoot or not preHumanoid or Teleport.IsLocalRagdolled(preCharacter, preHumanoid) then
+			task.wait(0.2)
+			continue
+		end
 		local itemName, itemCFrame, itemPosition, itemObject, itemPart = findNextCollectTarget()
 		if not itemName then
 			if isItemScanLoading() then
@@ -3126,11 +3254,10 @@ function Items.RunPriorityAutoCollect(mode)
 			task.wait(0.05)
 			continue
 		end
-		local character, root = Wait.ForCharacter(player, 5)
-		if root then
+		if preRoot then
 			ignoreCollectedTarget(itemObject, itemPart, itemPosition)
-			Teleport.MoveRoot(root, Teleport.GetItemCFrame(itemPart, { character, itemObject }), itemPart.Position)
-			Teleport.StabilizeItemView(root, itemPart)
+			Teleport.MoveRoot(preRoot, Teleport.GetItemCFrame(itemPart, { preCharacter, itemObject }), itemPart.Position)
+			Teleport.StabilizeItemView(preRoot, itemPart)
 			Teleport.AddStrike()
 			Teleport.StartFBlock()
 			createNotification(title, "Collected " .. itemName)
@@ -3412,7 +3539,7 @@ function Items.CleanupAutomation()
 	Items.ClearAutoPickupPart()
 	Items.ClearCrateCollectPart()
 	Items.ClearCrateWatcher()
-	pcall(function() game:GetService("ProximityPromptService").Enabled = true end)
+	Pickup.EnableService()
 	if autoHealConnection then
 		autoHealConnection:Disconnect()
 		autoHealConnection = nil
@@ -3502,7 +3629,7 @@ function Items.PulseToolUseInput(tool)
 	local activated = false
 	for _ = 1, 2 do
 		if not tool.Parent then break end
-		if pcall(function() tool:Activate() end) then activated = true end
+		if ActivateGated(tool) then activated = true end
 		task.wait(0.03)
 	end
 	return activated
@@ -6293,10 +6420,21 @@ local function PortedSections()
 		getAllItemsNoclipConnection = RunService.Stepped:Connect(function()
 			local current = Items.GetAllItemsEnabled and player.Character
 			if not current then return end
+			-- let the character stand on real ground for a moment after each grab so
+			-- the humanoid keeps floor detection instead of sitting in Freefall
+			if os.clock() < (Items.GetAllSettleUntil or 0) then return end
 			for _, object in ipairs(current:GetDescendants()) do
 				if object:IsA("BasePart") and object.CanCollide then object.CanCollide = false end
 			end
 		end)
+	end
+
+	local function RestoreGetAllCollide()
+		local character = player.Character
+		if not character then return end
+		for _, object in ipairs(character:GetDescendants()) do
+			if object:IsA("BasePart") and not object.CanCollide then object.CanCollide = true end
+		end
 	end
 
 	local function FindClosestGetAllTool()
@@ -6321,34 +6459,59 @@ local function PortedSections()
 		return closest
 	end
 
-	-- instant snap, no tween
-	local function SnapToGetAllTool(tool)
-		local character = player.Character
-		local root = character and character:FindFirstChild("HumanoidRootPart")
+	-- instant snap, no tween. Ground-solved, tight spread, and it goes through
+	-- Net.RunTeleport so LastTeleportAt and the velocity zero actually apply.
+	function Items.SnapToGetAllTool(tool)
+		local character, root = Wait.ForCharacter(player, 4)
 		local handle = tool and tool:FindFirstChild("Handle")
-		if not root or not handle then return false end
-		local target = handle.Position + Vector3.new(2, 0, 0)
-		root.CFrame = CFrame.lookAt(target, handle.Position)
+		if not root or not handle or not handle.Parent then return false end
+		local exclude = { character }
+		if tool.Parent then table.insert(exclude, tool) end
+		local cframe = Teleport.GetItemCFrame(handle, exclude) or (handle.CFrame + Vector3.new(2, 0, 0))
+		local previousSpread = Net.TeleportSpread
+		Net.TeleportSpread = 0.45
+		local ok = Net.RunTeleport(root, cframe, handle.Position)
+		Net.TeleportSpread = previousSpread
+		if not ok then return false end
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			pcall(function()
+				humanoid.PlatformStand = false
+				humanoid.Sit = false
+				if humanoid:GetState() ~= Enum.HumanoidStateType.Running then
+					humanoid:ChangeState(Enum.HumanoidStateType.Running)
+				end
+			end)
+		end
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 		return true
 	end
 
-	local function GetAllPickup(tool)
+	function Items.GetAllPickup(tool)
 		local handle = tool and tool:FindFirstChild("Handle")
 		local id = handle and handle:GetAttribute("ItemId")
-		if not id then return false end
+		if not id or Items.GetAllSeen[id] then return false end
+		local _, root = Wait.ForCharacter(player, 3)
+		if not root or not handle or not handle.Parent then return false end
+		if (root.Position - handle.Position).Magnitude > 18 then return false end
+		Items.GetAllSeen[id] = true
 		local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 		local itemRemote = remotes and remotes:FindFirstChild("Item")
-		if itemRemote then itemRemote:FireServer(id) end
+		if not itemRemote then return false end
+		local ok = pcall(function() itemRemote:FireServer(id) end)
+		if not ok then Items.GetAllSeen[id] = nil return false end
 		local itemGui = handle:FindFirstChild("ItemGui")
 		if itemGui then itemGui.Enabled = false end
+		ignoredCollectTargets[handle] = os.clock() + 8
 		return true
 	end
 
 	function Items.SetGetAllItems(state, silent)
 		Items.GetAllItemsEnabled = state == true
 		if Items.GetAllItemsEnabled then
+			Items.GetAllSeen = {}
+			Items.GetAllSettleUntil = 0
 			SetGetAllItemsNoclip(true)
 			if not getAllItemsRunning then
 				getAllItemsRunning = true
@@ -6357,10 +6520,13 @@ local function PortedSections()
 						local countdown = Main.FindSlapRoyaleTimer()
 						if countdown and countdown >= 1 and countdown <= 3 then
 							local tool = FindClosestGetAllTool()
-							if tool and SnapToGetAllTool(tool) then
+							if tool and Items.SnapToGetAllTool(tool) then
 								task.wait(0.2)
 								if Items.GetAllItemsEnabled and tool.Parent then
-									GetAllPickup(tool)
+									if Items.GetAllPickup(tool) then
+										Items.GetAllSettleUntil = os.clock() + 2.2
+										RestoreGetAllCollide()
+									end
 									task.wait(2)
 								end
 							else
