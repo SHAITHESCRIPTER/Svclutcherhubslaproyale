@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://flowauth.net/v1/loaders/640191f985626a57ee59353e7ccd0ed2.lua"))()
+loadstring(game:HttpGet("https://cdn.luaprotect.dev/u/0e2be6/5E41rfC1Qjuz8DRY"))()
